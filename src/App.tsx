@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Code2, Globe, LayoutGrid } from 'lucide-react';
+import { BookOpen, Code2, Download, Globe, LayoutGrid } from 'lucide-react';
 import type {
   AccountGroup,
   BookmarkItem,
@@ -21,6 +21,7 @@ import {
   resolveInputToUrl,
 } from './lib/browserUtils';
 import { downloadAndroidProjectZip } from './lib/androidProjectGenerator';
+import { downloadWindowsProjectZip } from './lib/windowsProjectGenerator';
 import { Header } from './components/Header';
 import { MobileBrowserFrame } from './components/MobileBrowserFrame';
 import { QuickSitesManager } from './components/QuickSitesManager';
@@ -130,6 +131,7 @@ export default function App() {
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id);
   const [activeView, setActiveView] = useState<StudioView>('browser');
   const [isExporting, setIsExporting] = useState(false);
+  const [isExportingWindows, setIsExportingWindows] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [appLock, setAppLock] = useState<StoredAppLock>(() =>
     readStorage<StoredAppLock>(STORAGE_KEYS.appLock, { enabled: false, salt: '', hash: '' })
@@ -615,6 +617,18 @@ export default function App() {
     }
   };
 
+  const handleDownloadWindowsZip = async () => {
+    setIsExportingWindows(true);
+    try {
+      const filename = await downloadWindowsProjectZip(config, quickSites, accountGroups);
+      showToast(`Downloaded ${filename}`);
+    } catch {
+      showToast('Windows ZIP export failed — please try again');
+    } finally {
+      setIsExportingWindows(false);
+    }
+  };
+
   const desktopSidePanel =
     activeView === 'sites' ? (
       <QuickSitesManager
@@ -650,7 +664,9 @@ export default function App() {
         accentColor={config.accentColor}
         siteCount={quickSites.length}
         onDownloadZip={handleDownloadZip}
+        onDownloadWindowsZip={handleDownloadWindowsZip}
         isExporting={isExporting}
+        isExportingWindows={isExportingWindows}
       />
     ) : (
       /* Default "Browser" view: Overview + Quick Actions right beside the live phone */
@@ -747,12 +763,21 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={handleDownloadWindowsZip}
+            disabled={isExportingWindows}
+            className="inline-flex h-11 items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 text-sm font-semibold text-sky-600 transition-colors hover:bg-sky-500/20 active:scale-[0.98] disabled:opacity-60 dark:text-sky-300"
+          >
+            <Download className="h-4 w-4" />
+            <span>{isExportingWindows ? 'Preparing EXE ZIP...' : 'Download Windows EXE ZIP'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveView('guide')}
             style={{ backgroundColor: config.accentColor }}
             className="inline-flex h-11 items-center gap-2 rounded-xl px-5 text-sm font-semibold text-white transition-transform hover:opacity-95 active:scale-[0.98]"
           >
             <BookOpen className="h-4 w-4" />
-            <span>How to build APK on GitHub</span>
+            <span>How to build APK &amp; EXE</span>
           </button>
         </div>
       </div>

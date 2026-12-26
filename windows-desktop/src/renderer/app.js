@@ -6,6 +6,8 @@ let appState = null;
 let homeEditMode = false;
 let recentsOpen = false;
 let modalOpen = false;
+let activeModalType = '';
+let findOpen = false;
 let liveRefreshTimer = null;
 let focusedRecentsIdx = 0;
 let isSyncingRecents = false;
@@ -20,7 +22,7 @@ function showToast(msg) {
   node.textContent = msg;
   node.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => node.classList.add('hidden'), 2200);
+  toastTimer = setTimeout(() => node.classList.add('hidden'), 2400);
 }
 
 function hostOf(rawUrl) {
@@ -29,6 +31,14 @@ function hostOf(rawUrl) {
   } catch {
     return '';
   }
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes) || 0;
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function brandColorFor(seed) {
@@ -63,15 +73,53 @@ function syncOverlayFlag() {
   api.setOverlayOpen(shouldHideWeb);
 }
 
+function openFindBar() {
+  findOpen = true;
+  document.body.classList.add('find-open');
+  el('findBar').classList.remove('hidden');
+  api.setFindBarOpen(true);
+  const input = el('findInput');
+  input.focus();
+  input.select();
+}
+
+function closeFindBar() {
+  findOpen = false;
+  document.body.classList.remove('find-open');
+  el('findBar').classList.add('hidden');
+  el('findCount').textContent = '0 / 0';
+  api.stopFindInPage();
+  api.setFindBarOpen(false);
+}
+
 function renderTopBar() {
   const active = getActiveTab();
   const hasUrl = Boolean(active && active.url && active.url !== 'about:blank');
   const showWeb = Boolean(active && !active.showingHome && hasUrl);
 
+  document.body.classList.toggle('fullscreen', Boolean(appState.isHtmlFullscreen));
+  document.body.setAttribute('data-theme', appState.settings.homeTheme || 'aurora');
+
   el('btnBack').disabled = !active || (!active.canGoBack && !showWeb);
   el('btnForward').disabled = !active || !active.canGoForward;
   el('btnReload').disabled = !hasUrl;
   el('tabCountBadge').textContent = String(appState.tabs.length);
+
+  const shieldBtn = el('btnShield');
+  const shieldBadge = el('shieldBadge');
+  const blocked = Number(appState.adsBlockedCount) || 0;
+  shieldBtn.classList.toggle('active', Boolean(appState.settings.adBlockEnabled));
+  shieldBtn.title = appState.settings.adBlockEnabled
+    ? `Ad Shield ON — ${blocked} blocked`
+    : 'Ad Shield OFF — click to enable';
+  if (appState.settings.adBlockEnabled && blocked > 0) {
+    shieldBadge.textContent = blocked > 99 ? '99+' : String(blocked);
+    shieldBadge.classList.remove('hidden');
+  } else {
+    shieldBadge.classList.add('hidden');
+  }
+
+  el('downloadsBadge').classList.toggle('hidden', !(appState.activeDownloadsCount > 0));
 
   const omnibox = el('omnibox');
   omnibox.classList.toggle('private', Boolean(active && active.isIncognito));
@@ -105,6 +153,16 @@ function renderTopBar() {
   el('progressLine').classList.toggle('loading', Boolean(active && active.isLoading && showWeb));
 }
 
+function renderErrorScreen() {
+  const active = getActiveTab();
+  const hasError = Boolean(active && !active.showingHome && active.loadError);
+  el('errorScreen').classList.toggle('hidden', !hasError);
+  if (hasError) {
+    el('errorMessage').textContent = active.loadError;
+    el('errorUrl').textContent = active.url || '';
+  }
+}
+
 function createIconElement(name, url) {
   const box = document.createElement('div');
   box.className = 'app-icon-box';
@@ -130,13 +188,13 @@ function createIconElement(name, url) {
   return box;
 }
 
-function attachDragReorder(cell, groupId, orderedIds, cardEl, startIdx, allCells) {
+function attachDragReorder(cell, groupId, orderedIds, startIdx, allCells) {
   let holding = false;
   let dragging = false;
   let holdTimer = null;
   let startX = 0;
   let currentIdx = startIdx;
-  const slotStep = 88; // 78px cell + 10px gap
+  const slotStep = 88;
 
   const clearHold = () => {
     if (holdTimer) {
@@ -265,7 +323,7 @@ function renderHome() {
 
       appCells.push(cell);
       card.appendChild(cell);
-      attachDragReorder(cell, group.id, orderedIds, card, idx, appCells);
+      attachDragReorder(cell, group.id, orderedIds, idx, appCells);
     });
 
     const addCell = document.createElement('div');
@@ -286,7 +344,6 @@ function renderHome() {
     container.appendChild(wrap);
   }
 
-  // Bookmarks / Recently Visited
   const recentSection = el('recentSection');
   const recentList = el('recentList');
   const entries = appState.bookmarks.length > 0 ? appState.bookmarks : appState.history;
@@ -360,6 +417,21 @@ function renderRecents() {
       api.switchTab(tab.id, true);
     });
 
+    head.appendChild(badge);
+    head.appendChild(title);
+
+    if (tab.isAudible || tab.isMuted) {
+      const muteBtn = document.createElement('button');
+      muteBtn.className = 'tab-card-action';
+      muteBtn.title = tab.isMuted ? 'Unmute tab' : 'Mute tab';
+      muteBtn.textContent = tab.isMuted ? '🔇' : '🔊';
+      muteBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        api.toggleMuteTab(tab.id);
+      });
+      head.appendChild(muteBtn);
+    }
+
     const closeBtn = document.createElement('button');
     closeBtn.className = 'tab-card-close';
     closeBtn.textContent = '✕';
@@ -367,9 +439,6 @@ function renderRecents() {
       e.stopPropagation();
       api.closeTab(tab.id);
     });
-
-    head.appendChild(badge);
-    head.appendChild(title);
     head.appendChild(closeBtn);
 
     const preview = document.createElement('div');
@@ -400,7 +469,6 @@ function renderRecents() {
     card.appendChild(preview);
     carousel.appendChild(card);
 
-    // Mini strip thumbnail
     const mini = document.createElement('div');
     mini.className = `mini-thumb${idx === focusedRecentsIdx ? ' active' : ''}`;
     if (tab.thumbnail) {
@@ -485,9 +553,9 @@ function stopLiveTimer() {
   }
 }
 
-// Modals
-function openModal(title, builder) {
+function openModal(title, type, builder) {
   modalOpen = true;
+  activeModalType = type;
   el('modalTitle').textContent = title;
   const body = el('modalBody');
   body.innerHTML = '';
@@ -498,19 +566,139 @@ function openModal(title, builder) {
 
 function closeModal() {
   modalOpen = false;
+  activeModalType = '';
   el('modalBackdrop').classList.add('hidden');
   syncOverlayFlag();
 }
 
+function renderDownloadsModalBody(body) {
+  body.innerHTML = '';
+  const topRow = document.createElement('div');
+  topRow.className = 'btn-row';
+  topRow.style.marginTop = '0';
+  topRow.style.justifyContent = 'space-between';
+
+  const folderBtn = document.createElement('button');
+  folderBtn.className = 'secondary-btn';
+  folderBtn.textContent = 'Open Downloads Folder';
+  folderBtn.onclick = () => api.openDownloadsFolder();
+
+  const clearBtn = document.createElement('button');
+  clearBtn.className = 'danger-btn';
+  clearBtn.textContent = 'Clear Completed';
+  clearBtn.onclick = () => api.clearDownloads();
+
+  topRow.appendChild(folderBtn);
+  topRow.appendChild(clearBtn);
+  body.appendChild(topRow);
+
+  const list = appState.downloads || [];
+  if (!list.length) {
+    const empty = document.createElement('p');
+    empty.style.color = '#94a3b8';
+    empty.style.fontSize = '13px';
+    empty.style.padding = '12px 0';
+    empty.textContent = 'No downloads yet. Any file you download appears here.';
+    body.appendChild(empty);
+    return;
+  }
+
+  list.forEach((dl) => {
+    const item = document.createElement('div');
+    item.className = 'list-item';
+
+    const info = document.createElement('div');
+    info.className = 'info';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = dl.filename;
+
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    const pct = dl.totalBytes > 0 ? Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100)) : 0;
+    if (dl.state === 'progressing') {
+      sub.textContent = dl.isPaused
+        ? `Paused · ${formatBytes(dl.receivedBytes)} / ${dl.totalBytes ? formatBytes(dl.totalBytes) : '...'}`
+        : `${pct}% · ${formatBytes(dl.receivedBytes)} / ${dl.totalBytes ? formatBytes(dl.totalBytes) : '...'}`;
+    } else if (dl.state === 'completed') {
+      sub.textContent = `Completed · ${formatBytes(dl.totalBytes || dl.receivedBytes)}`;
+    } else {
+      sub.textContent = dl.state === 'cancelled' ? 'Cancelled' : 'Interrupted';
+    }
+    info.appendChild(title);
+    info.appendChild(sub);
+
+    if (dl.state === 'progressing') {
+      const bar = document.createElement('div');
+      bar.className = 'dl-progress';
+      const fill = document.createElement('div');
+      fill.className = 'dl-progress-fill';
+      fill.style.width = `${Math.max(4, pct)}%`;
+      bar.appendChild(fill);
+      info.appendChild(bar);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'dl-actions';
+    if (dl.state === 'progressing') {
+      const pauseBtn = document.createElement('button');
+      pauseBtn.className = 'secondary-btn';
+      pauseBtn.textContent = dl.isPaused ? 'Resume' : 'Pause';
+      pauseBtn.onclick = () => api.downloadAction(dl.id, 'pause');
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'danger-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = () => api.downloadAction(dl.id, 'cancel');
+      actions.appendChild(pauseBtn);
+      actions.appendChild(cancelBtn);
+    } else if (dl.state === 'completed' && dl.savePath) {
+      const openBtn = document.createElement('button');
+      openBtn.className = 'secondary-btn';
+      openBtn.textContent = 'Open';
+      openBtn.onclick = () => api.downloadAction(dl.id, 'open');
+      const showBtn = document.createElement('button');
+      showBtn.className = 'secondary-btn';
+      showBtn.textContent = 'Folder';
+      showBtn.onclick = () => api.downloadAction(dl.id, 'reveal');
+      actions.appendChild(openBtn);
+      actions.appendChild(showBtn);
+    }
+
+    item.appendChild(info);
+    item.appendChild(actions);
+    body.appendChild(item);
+  });
+}
+
+function openDownloadsModal() {
+  openModal('Downloads', 'downloads', renderDownloadsModalBody);
+}
+
 function openSiteModal(site, preselectedGroupId) {
   const isEdit = Boolean(site);
-  openModal(isEdit ? 'Edit App Shortcut' : 'Add App Shortcut', (body) => {
+  openModal(isEdit ? 'Edit App Shortcut' : 'Add App Shortcut', 'site', (body) => {
     const nameField = document.createElement('div');
     nameField.className = 'field';
-    nameField.innerHTML = `<label>App Name</label><input id="fSiteName" placeholder="e.g. YouTube" />`;
+    const nameLbl = document.createElement('label');
+    nameLbl.textContent = 'App Name';
+    const nameInput = document.createElement('input');
+    nameInput.id = 'fSiteName';
+    nameInput.placeholder = 'e.g. YouTube';
+    nameInput.value = isEdit ? site.name : '';
+    nameField.appendChild(nameLbl);
+    nameField.appendChild(nameInput);
+
     const urlField = document.createElement('div');
     urlField.className = 'field';
-    urlField.innerHTML = `<label>Website URL</label><input id="fSiteUrl" placeholder="https://www.youtube.com" />`;
+    const urlLbl = document.createElement('label');
+    urlLbl.textContent = 'Website URL';
+    const urlInput = document.createElement('input');
+    urlInput.id = 'fSiteUrl';
+    urlInput.placeholder = 'https://www.youtube.com';
+    urlInput.value = isEdit ? site.url : '';
+    urlField.appendChild(urlLbl);
+    urlField.appendChild(urlInput);
+
     const grpField = document.createElement('div');
     grpField.className = 'field';
     const sel = document.createElement('select');
@@ -521,6 +709,7 @@ function openSiteModal(site, preselectedGroupId) {
       opt.textContent = g.name;
       sel.appendChild(opt);
     });
+    sel.value = isEdit ? site.groupId : preselectedGroupId || appState.accountGroups[0]?.id || '';
     const grpLbl = document.createElement('label');
     grpLbl.textContent = 'Account Space';
     grpField.appendChild(grpLbl);
@@ -529,10 +718,6 @@ function openSiteModal(site, preselectedGroupId) {
     body.appendChild(nameField);
     body.appendChild(urlField);
     body.appendChild(grpField);
-
-    el('fSiteName').value = isEdit ? site.name : '';
-    el('fSiteUrl').value = isEdit ? site.url : '';
-    sel.value = isEdit ? site.groupId : preselectedGroupId || appState.accountGroups[0]?.id || '';
 
     const row = document.createElement('div');
     row.className = 'btn-row';
@@ -557,8 +742,8 @@ function openSiteModal(site, preselectedGroupId) {
     saveBtn.onclick = async () => {
       const ok = await api.saveSite({
         id: isEdit ? site.id : undefined,
-        name: el('fSiteName').value.trim(),
-        url: el('fSiteUrl').value.trim(),
+        name: nameInput.value.trim(),
+        url: urlInput.value.trim(),
         groupId: sel.value
       });
       if (ok) {
@@ -577,12 +762,17 @@ function openSiteModal(site, preselectedGroupId) {
 function openGroupModal(group) {
   const isEdit = Boolean(group);
   let chosenColor = isEdit ? group.colorHex : ACCOUNT_COLORS[0];
-  openModal(isEdit ? 'Edit Account Space' : 'New Account Space', (body) => {
+  openModal(isEdit ? 'Edit Account Space' : 'New Account Space', 'group', (body) => {
     const fName = document.createElement('div');
     fName.className = 'field';
-    fName.innerHTML = `<label>Account Name</label><input id="fGroupName" placeholder="e.g. Work Gmail" />`;
+    const lbl = document.createElement('label');
+    lbl.textContent = 'Account Name';
+    const input = document.createElement('input');
+    input.placeholder = 'e.g. Work Gmail';
+    input.value = isEdit ? group.name : '';
+    fName.appendChild(lbl);
+    fName.appendChild(input);
     body.appendChild(fName);
-    el('fGroupName').value = isEdit ? group.name : '';
 
     const fCol = document.createElement('div');
     fCol.className = 'field';
@@ -627,7 +817,7 @@ function openGroupModal(group) {
     save.onclick = async () => {
       const ok = await api.saveGroup({
         id: isEdit ? group.id : undefined,
-        name: el('fGroupName').value.trim(),
+        name: input.value.trim(),
         colorHex: chosenColor
       });
       if (ok) openManageSpacesModal();
@@ -639,7 +829,7 @@ function openGroupModal(group) {
 }
 
 function openManageSpacesModal() {
-  openModal('Manage Account Spaces', (body) => {
+  openModal('Manage Account Spaces', 'spaces', (body) => {
     appState.accountGroups.forEach((g) => {
       const item = document.createElement('div');
       item.className = 'list-item';
@@ -647,6 +837,7 @@ function openManageSpacesModal() {
       dot.style.width = '10px';
       dot.style.height = '10px';
       dot.style.borderRadius = '50%';
+      dot.style.flexShrink = '0';
       dot.style.background = g.colorHex;
       const info = document.createElement('div');
       info.className = 'info';
@@ -658,12 +849,21 @@ function openManageSpacesModal() {
       sub.textContent = g.isOther ? 'Default shared session' : 'Isolated cookies & login container';
       info.appendChild(t);
       info.appendChild(sub);
+
+      const clearBtn = document.createElement('button');
+      clearBtn.className = 'danger-btn';
+      clearBtn.textContent = 'Logout';
+      clearBtn.title = 'Clear cookies & storage for this space';
+      clearBtn.onclick = () => api.clearGroupCookies(g.id);
+
       const edit = document.createElement('button');
       edit.className = 'secondary-btn';
       edit.textContent = 'Edit';
       edit.onclick = () => openGroupModal(g);
+
       item.appendChild(dot);
       item.appendChild(info);
+      item.appendChild(clearBtn);
       item.appendChild(edit);
       body.appendChild(item);
     });
@@ -676,7 +876,7 @@ function openManageSpacesModal() {
 }
 
 function openEntriesModal(title, list, isHistory) {
-  openModal(title, (body) => {
+  openModal(title, isHistory ? 'history' : 'bookmarks', (body) => {
     if (!list.length) {
       const p = document.createElement('p');
       p.style.color = '#94a3b8';
@@ -696,7 +896,7 @@ function openEntriesModal(title, list, isHistory) {
       };
       body.appendChild(clear);
     }
-    list.slice(0, 60).forEach((entry) => {
+    list.slice(0, 80).forEach((entry) => {
       const item = document.createElement('div');
       item.className = 'list-item';
       item.style.cursor = 'pointer';
@@ -722,16 +922,24 @@ function openEntriesModal(title, list, isHistory) {
 
 function openPinSettingsModal() {
   const enabled = appState.settings.appLockEnabled;
-  openModal(enabled ? 'Manage App Lock PIN' : 'Set App Lock PIN', (body) => {
+  openModal(enabled ? 'Manage App Lock PIN' : 'Set App Lock PIN', 'pin', (body) => {
     const field = document.createElement('div');
     field.className = 'field';
-    field.innerHTML = `<label>${enabled ? 'Enter Current PIN to disable' : 'Choose a 4–8 digit PIN'}</label><input id="fPin" type="password" inputmode="numeric" maxlength="8" placeholder="••••" />`;
+    const lbl = document.createElement('label');
+    lbl.textContent = enabled ? 'Enter Current PIN to disable' : 'Choose a 4–8 digit PIN';
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.inputMode = 'numeric';
+    input.maxLength = 8;
+    input.placeholder = '••••';
+    field.appendChild(lbl);
+    field.appendChild(input);
     body.appendChild(field);
     const btn = document.createElement('button');
     btn.className = enabled ? 'danger-btn full' : 'primary-btn full';
     btn.textContent = enabled ? 'Disable App Lock' : 'Enable App Lock';
     btn.onclick = async () => {
-      const pin = el('fPin').value.trim();
+      const pin = input.value.trim();
       const res = enabled ? await api.disablePin(pin) : await api.setPin(pin);
       if (res.ok) {
         closeModal();
@@ -746,12 +954,19 @@ function openPinSettingsModal() {
 
 function openSettingsModal() {
   const s = appState.settings;
-  openModal('TurboBrowser Settings', (body) => {
+  openModal('TurboBrowser Settings', 'settings', (body) => {
     const addToggle = (label, sub, checked, onChange) => {
       const row = document.createElement('div');
       row.className = 'setting-row';
       const left = document.createElement('div');
-      left.innerHTML = `<div class="label">${label}</div><div class="sub">${sub}</div>`;
+      const lEl = document.createElement('div');
+      lEl.className = 'label';
+      lEl.textContent = label;
+      const sEl = document.createElement('div');
+      sEl.className = 'sub';
+      sEl.textContent = sub;
+      left.appendChild(lEl);
+      left.appendChild(sEl);
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = Boolean(checked);
@@ -765,7 +980,14 @@ function openSettingsModal() {
       const row = document.createElement('div');
       row.className = 'setting-row';
       const left = document.createElement('div');
-      left.innerHTML = `<div class="label">${label}</div><div class="sub">${sub}</div>`;
+      const lEl = document.createElement('div');
+      lEl.className = 'label';
+      lEl.textContent = label;
+      const sEl = document.createElement('div');
+      sEl.className = 'sub';
+      sEl.textContent = sub;
+      left.appendChild(lEl);
+      left.appendChild(sEl);
       const btn = document.createElement('button');
       btn.className = 'secondary-btn';
       btn.textContent = btnText;
@@ -775,12 +997,18 @@ function openSettingsModal() {
       body.appendChild(row);
     };
 
-    addAction('Account Spaces', 'Add, rename, or delete isolated login rows', 'Manage', openManageSpacesModal);
+    addAction('Account Spaces', 'Add, rename, clear cookies, or delete spaces', 'Manage', openManageSpacesModal);
     addAction('Add Website Shortcut', 'Pin a site to any account space', 'Add', () => openSiteModal(null, appState.accountGroups[0]?.id));
+    addAction('Downloads', `${(appState.downloads || []).length} files tracked`, 'Open', openDownloadsModal);
     addAction('Bookmarks', `${appState.bookmarks.length} saved pages`, 'Open', () => openEntriesModal('Bookmarks', appState.bookmarks, false));
     addAction('History', `${appState.history.length} recent pages`, 'Open', () => openEntriesModal('History', appState.history, true));
 
-    addToggle('Ad & Tracker Shield', 'Block ad networks and trackers automatically', s.adBlockEnabled, (v) => api.updateSettings({ adBlockEnabled: v }));
+    addToggle(
+      'Ad & Tracker Shield',
+      `Blocks 60+ ad/tracker networks (${appState.adsBlockedCount || 0} blocked this session)`,
+      s.adBlockEnabled,
+      (v) => api.updateSettings({ adBlockEnabled: v })
+    );
     addToggle('Pop-up Blocker', 'Block unwanted pop-up windows', s.popupBlockEnabled, (v) => api.updateSettings({ popupBlockEnabled: v }));
     addToggle('Keep Background Tabs Live', 'Receive WhatsApp / Gmail / OTP updates in background', s.backgroundKeepAlive, (v) => {
       api.updateSettings({ backgroundKeepAlive: v });
@@ -789,6 +1017,28 @@ function openSettingsModal() {
     addToggle('Default Desktop Mode', 'Load full desktop sites on new tabs', s.desktopModeDefault, (v) => api.updateSettings({ desktopModeDefault: v }));
 
     addAction('App Lock (PIN)', s.appLockEnabled ? 'Enabled — asked on app launch' : 'Protect TurboBrowser with a PIN', s.appLockEnabled ? 'Manage' : 'Set PIN', openPinSettingsModal);
+
+    const themeRow = document.createElement('div');
+    themeRow.className = 'field';
+    const themeLbl = document.createElement('label');
+    themeLbl.textContent = 'Home Wallpaper Theme';
+    const themeSel = document.createElement('select');
+    [
+      ['aurora', 'Midnight Aurora'],
+      ['cosmic', 'Deep Cosmic'],
+      ['ocean', 'Ocean Glass'],
+      ['carbon', 'Carbon Minimal']
+    ].forEach(([val, text]) => {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = text;
+      themeSel.appendChild(o);
+    });
+    themeSel.value = s.homeTheme || 'aurora';
+    themeSel.onchange = () => api.updateSettings({ homeTheme: themeSel.value });
+    themeRow.appendChild(themeLbl);
+    themeRow.appendChild(themeSel);
+    body.appendChild(themeRow);
 
     const engRow = document.createElement('div');
     engRow.className = 'field';
@@ -831,8 +1081,104 @@ function renderAll(state) {
   appState = state;
   renderTopBar();
   renderHome();
+  renderErrorScreen();
   renderRecents();
   renderLock();
+  if (modalOpen && activeModalType === 'downloads') {
+    renderDownloadsModalBody(el('modalBody'));
+  }
+}
+
+async function handleShortcutAction(action) {
+  if (!appState) return;
+  switch (action) {
+    case 'new-tab':
+      if (recentsOpen) closeRecents();
+      api.createTab({ url: '', isIncognito: false });
+      break;
+    case 'new-private-tab':
+      if (recentsOpen) closeRecents();
+      api.createTab({ url: '', isIncognito: true });
+      break;
+    case 'toggle-recents':
+      if (recentsOpen) closeRecents();
+      else openRecents();
+      break;
+    case 'close-tab': {
+      const active = getActiveTab();
+      if (active) api.closeTab(active.id);
+      break;
+    }
+    case 'focus-url':
+      if (recentsOpen) closeRecents();
+      el('urlInput').focus();
+      el('urlInput').select();
+      break;
+    case 'open-find':
+      openFindBar();
+      break;
+    case 'open-downloads':
+      if (recentsOpen) closeRecents();
+      openDownloadsModal();
+      break;
+    case 'open-history':
+      if (recentsOpen) closeRecents();
+      openEntriesModal('History', appState.history, true);
+      break;
+    case 'open-bookmarks':
+      if (recentsOpen) closeRecents();
+      openEntriesModal('Bookmarks', appState.bookmarks, false);
+      break;
+    case 'reload':
+      api.reload();
+      break;
+    case 'back':
+      api.goBack();
+      break;
+    case 'forward':
+      api.goForward();
+      break;
+    case 'toggle-fullscreen':
+      api.toggleFullscreen();
+      break;
+    case 'zoom-in': {
+      const pct = await api.zoomTab('in');
+      showToast(`Zoom ${pct}%`);
+      break;
+    }
+    case 'zoom-out': {
+      const pct = await api.zoomTab('out');
+      showToast(`Zoom ${pct}%`);
+      break;
+    }
+    case 'zoom-reset': {
+      const pct = await api.zoomTab('reset');
+      showToast(`Zoom ${pct}%`);
+      break;
+    }
+    case 'toggle-mute': {
+      const muted = await api.toggleMuteTab();
+      showToast(muted ? 'Tab muted' : 'Tab unmuted');
+      break;
+    }
+    case 'next-tab':
+    case 'prev-tab': {
+      if (appState.tabs.length <= 1) break;
+      const cur = Math.max(0, appState.activeIndex);
+      const next = action === 'next-tab'
+        ? (cur + 1) % appState.tabs.length
+        : (cur - 1 + appState.tabs.length) % appState.tabs.length;
+      api.switchTab(appState.tabs[next].id, true);
+      break;
+    }
+    case 'escape':
+      if (modalOpen) closeModal();
+      else if (recentsOpen) closeRecents();
+      else if (findOpen) closeFindBar();
+      break;
+    default:
+      break;
+  }
 }
 
 // Wire Static Controls
@@ -850,6 +1196,13 @@ el('btnNewTab').onclick = () => {
 };
 el('btnTabs').onclick = () => (recentsOpen ? closeRecents() : openRecents());
 el('btnSettings').onclick = openSettingsModal;
+el('btnDownloads').onclick = openDownloadsModal;
+el('btnFind').onclick = () => (findOpen ? closeFindBar() : openFindBar());
+el('btnShield').onclick = async () => {
+  const next = !appState.settings.adBlockEnabled;
+  await api.updateSettings({ adBlockEnabled: next });
+  showToast(next ? 'Ad & Tracker Shield ON' : 'Ad Shield paused');
+};
 el('btnHomeEdit').onclick = () => {
   homeEditMode = !homeEditMode;
   renderHome();
@@ -863,6 +1216,31 @@ el('btnDesktopToggle').onclick = async () => {
   const isDesk = await api.toggleDesktopMode();
   showToast(isDesk ? 'Desktop view ON' : 'Mobile view ON');
 };
+
+// Error page buttons
+el('btnErrorRetry').onclick = () => api.reload();
+el('btnErrorHome').onclick = () => api.toggleHome();
+
+// Find bar controls
+el('findInput').addEventListener('input', (e) => {
+  const q = e.target.value;
+  if (!q.trim()) {
+    el('findCount').textContent = '0 / 0';
+    api.stopFindInPage();
+    return;
+  }
+  api.findInPage(q, { forward: true, findNext: false });
+});
+el('findInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    api.findInPage(e.target.value, { forward: !e.shiftKey, findNext: true });
+  } else if (e.key === 'Escape') {
+    closeFindBar();
+  }
+});
+el('btnFindPrev').onclick = () => api.findInPage(el('findInput').value, { forward: false, findNext: true });
+el('btnFindNext').onclick = () => api.findInPage(el('findInput').value, { forward: true, findNext: true });
+el('btnFindClose').onclick = closeFindBar;
 
 el('urlInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
@@ -902,7 +1280,6 @@ el('cbLiveMode').addEventListener('change', async (e) => {
   }
 });
 
-// Bidirectional mini-strip scroll sync
 el('recentsMiniStrip').addEventListener('scroll', () => {
   if (isSyncingRecents || !recentsOpen) return;
   const strip = el('recentsMiniStrip');
@@ -931,13 +1308,11 @@ el('recentsMiniStrip').addEventListener('scroll', () => {
   }
 });
 
-// Modal close
 el('modalCloseBtn').onclick = closeModal;
 el('modalBackdrop').addEventListener('click', (e) => {
   if (e.target === el('modalBackdrop')) closeModal();
 });
 
-// App Lock unlock
 const tryUnlock = async () => {
   const pin = el('lockPinInput').value.trim();
   const res = await api.unlock(pin);
@@ -956,35 +1331,80 @@ el('lockPinInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') tryUnlock();
 });
 
-// Keyboard shortcuts
+// Keyboard shortcuts when renderer has focus
 window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === 't' && !e.shiftKey) {
+  const key = e.key.toLowerCase();
+  const ctrl = e.ctrlKey || e.metaKey;
+
+  if (ctrl && !e.shiftKey && key === 't') {
     e.preventDefault();
-    if (recentsOpen) closeRecents();
-    api.createTab({ url: '', isIncognito: false });
-  } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 't') {
+    handleShortcutAction('new-tab');
+  } else if (ctrl && e.shiftKey && key === 'n') {
     e.preventDefault();
-    if (recentsOpen) closeRecents();
-    else openRecents();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+    handleShortcutAction('new-private-tab');
+  } else if (ctrl && e.shiftKey && key === 't') {
     e.preventDefault();
-    el('urlInput').focus();
-    el('urlInput').select();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'r') {
+    handleShortcutAction('toggle-recents');
+  } else if (ctrl && !e.shiftKey && key === 'w') {
     e.preventDefault();
-    api.reload();
+    handleShortcutAction('close-tab');
+  } else if (ctrl && !e.shiftKey && key === 'l') {
+    e.preventDefault();
+    handleShortcutAction('focus-url');
+  } else if (ctrl && !e.shiftKey && key === 'f') {
+    e.preventDefault();
+    handleShortcutAction('open-find');
+  } else if (ctrl && !e.shiftKey && key === 'j') {
+    e.preventDefault();
+    handleShortcutAction('open-downloads');
+  } else if (ctrl && !e.shiftKey && key === 'h') {
+    e.preventDefault();
+    handleShortcutAction('open-history');
+  } else if (ctrl && !e.shiftKey && key === 'b') {
+    e.preventDefault();
+    handleShortcutAction('open-bookmarks');
+  } else if (ctrl && !e.shiftKey && key === 'r') {
+    e.preventDefault();
+    handleShortcutAction('reload');
+  } else if (key === 'f5') {
+    e.preventDefault();
+    handleShortcutAction('reload');
+  } else if (key === 'f11') {
+    e.preventDefault();
+    handleShortcutAction('toggle-fullscreen');
+  } else if (ctrl && (key === '=' || key === '+')) {
+    e.preventDefault();
+    handleShortcutAction('zoom-in');
+  } else if (ctrl && key === '-') {
+    e.preventDefault();
+    handleShortcutAction('zoom-out');
+  } else if (ctrl && key === '0') {
+    e.preventDefault();
+    handleShortcutAction('zoom-reset');
+  } else if (ctrl && !e.shiftKey && key === 'm') {
+    e.preventDefault();
+    handleShortcutAction('toggle-mute');
+  } else if (ctrl && key === 'tab') {
+    e.preventDefault();
+    handleShortcutAction(e.shiftKey ? 'prev-tab' : 'next-tab');
   } else if (e.altKey && e.key === 'ArrowLeft') {
     e.preventDefault();
-    api.goBack();
+    handleShortcutAction('back');
   } else if (e.altKey && e.key === 'ArrowRight') {
     e.preventDefault();
-    api.goForward();
+    handleShortcutAction('forward');
   } else if (e.key === 'Escape') {
-    if (modalOpen) closeModal();
-    else if (recentsOpen) closeRecents();
+    handleShortcutAction('escape');
   }
 });
 
 // Boot
 api.onState(renderAll);
+api.onToast(showToast);
+api.onShortcut(handleShortcutAction);
+api.onFindResult((res) => {
+  const total = res.matches || 0;
+  const active = total > 0 ? res.activeMatchOrdinal || 1 : 0;
+  el('findCount').textContent = `${active} / ${total}`;
+});
 api.getState().then(renderAll);

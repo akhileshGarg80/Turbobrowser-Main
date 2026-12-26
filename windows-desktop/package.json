@@ -1,15 +1,16 @@
 {
   "name": "turbobrowser-windows",
   "productName": "TurboBrowser",
-  "version": "1.0.0",
-  "description": "Fast, private, multi-account desktop browser for Windows with isolated login spaces, persistent tabs, and built-in ad shield.",
+  "version": "2.0.0",
+  "description": "Fast, private, multi-account desktop browser for Windows with isolated login spaces, downloads manager, find-in-page, persistent tabs, and built-in ad shield.",
   "main": "src/main.js",
   "author": "TurboBrowser",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "build:win": "electron-builder --win",
-    "build:portable": "electron-builder --win portable",
+    "build:win": "electron-builder --win nsis portable --x64",
+    "build:installer": "electron-builder --win nsis --x64",
+    "build:portable": "electron-builder --win portable --x64",
     "check": "node --check src/main.js && node --check src/preload.js && node --check src/renderer/app.js"
   },
   "devDependencies": {
@@ -19,7 +20,9 @@
   "build": {
     "appId": "com.turbobrowser.desktop",
     "productName": "TurboBrowser",
+    "copyright": "Copyright © TurboBrowser",
     "asar": true,
+    "compression": "normal",
     "directories": {
       "output": "dist"
     },
@@ -30,6 +33,8 @@
     ],
     "win": {
       "icon": "assets/icon.png",
+      "requestedExecutionLevel": "asInvoker",
+      "verifyUpdateCodeSignature": false,
       "target": [
         {
           "target": "nsis",
@@ -39,16 +44,19 @@
           "target": "portable",
           "arch": ["x64"]
         }
-      ],
-      "artifactName": "TurboBrowser-${version}-${arch}-${target}.${ext}"
+      ]
     },
     "nsis": {
+      "artifactName": "TurboBrowser-Setup-${version}-${arch}.exe",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
+      "allowElevation": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "TurboBrowser"
+      "shortcutName": "TurboBrowser",
+      "uninstallDisplayName": "TurboBrowser",
+      "deleteAppDataOnUninstall": false
     },
     "portable": {
       "artifactName": "TurboBrowser-Portable-${version}-${arch}.exe"

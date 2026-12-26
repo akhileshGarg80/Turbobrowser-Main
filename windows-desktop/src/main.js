@@ -1,17 +1,28 @@
 'use strict';
 
-const { app, BrowserWindow, WebContentsView, ipcMain, session, shell, nativeImage, Menu } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  WebContentsView,
+  ipcMain,
+  session,
+  shell,
+  nativeImage,
+  Menu,
+  clipboard
+} = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
 const TOP_BAR_HEIGHT = 52;
+const FIND_BAR_HEIGHT = 44;
 const STORE_FILENAME = 'turbobrowser-store.json';
 
 const DESKTOP_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
 const AD_HOST_PATTERNS = [
   'doubleclick.net',
@@ -31,6 +42,7 @@ const AD_HOST_PATTERNS = [
   'exoclick.com',
   'mgid.com',
   'criteo.com',
+  'criteo.net',
   'scorecardresearch.com',
   'quantserve.com',
   'zedo.com',
@@ -43,7 +55,43 @@ const AD_HOST_PATTERNS = [
   'pagead2.googlesyndication.com',
   'ad.doubleclick.net',
   'static.ads-twitter.com',
-  'connect.facebook.net/en_US/fbevents.js'
+  'connect.facebook.net/en_US/fbevents.js',
+  'analytics.tiktok.com',
+  'ads.yahoo.com',
+  'ads.linkedin.com',
+  'bat.bing.com',
+  'hotjar.com',
+  'clarity.ms',
+  'doubleverify.com',
+  'casalemedia.com',
+  'indexww.com',
+  'adform.net',
+  'revcontent.com',
+  'yieldmo.com',
+  'sharethrough.com',
+  'smartadserver.com',
+  'bidswitch.net',
+  'demdex.net',
+  'krxd.net',
+  'bluekai.com',
+  'eyeota.net',
+  'mathtag.com',
+  'rlcdn.com',
+  'tapad.com',
+  'branch.io',
+  'appsflyer.com',
+  'adjust.com',
+  'mixpanel.com',
+  'segment.io',
+  'newrelic.com',
+  'coinhive.com',
+  'coin-hive.com',
+  'jsecoin.com',
+  'adsterra.com',
+  'hilltopads.net',
+  'clickadu.com',
+  'trafficjunky.com',
+  'juicyads.com'
 ];
 
 const DEFAULT_GROUPS = [
@@ -76,14 +124,36 @@ const DEFAULT_SITES = [
   { id: 'site-other-cricbuzz', name: 'Cricbuzz', url: 'https://www.cricbuzz.com', profileId: 'default', profileLabel: '', groupId: 'grp-other' }
 ];
 
+const VALID_THEMES = new Set(['aurora', 'cosmic', 'ocean', 'carbon']);
+
 let mainWindow = null;
 let store = null;
 let storePath = '';
 let tabs = [];
 let activeTabId = null;
 let isOverlayOpen = false;
+let isFindBarOpen = false;
+let isHtmlFullscreen = false;
 let isSessionUnlocked = true;
+let adsBlockedCount = 0;
+let emitBlockedTimer = null;
+
 const configuredPartitions = new Set();
+const downloads = [];
+const downloadItems = new Map();
+
+// Prevent duplicate TurboBrowser instances on Windows
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
 
 function safeProfileId(raw) {
   const cleaned = String(raw || 'default')
@@ -104,10 +174,16 @@ function isAllowedWebUrl(raw) {
   }
 }
 
+function isSafeExternalUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  return /^mailto:/i.test(raw) || /^tel:/i.test(raw);
+}
+
 function resolveInputToUrl(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return 'https://www.google.com';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed)) return `http://${trimmed}`;
   if (trimmed.includes('.') && !trimmed.includes(' ')) return `https://${trimmed}`;
   const engine = (store && store.settings && store.settings.searchEngineUrl) || 'https://www.google.com/search?q=';
   return engine + encodeURIComponent(trimmed);
@@ -121,6 +197,24 @@ function hostOf(rawUrl) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function emitToast(message) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('turbo:toast', String(message || ''));
+}
+
+function emitShortcut(action) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('turbo:shortcut', String(action || ''));
+}
+
 function defaultStore() {
   return {
     settings: {
@@ -130,6 +224,7 @@ function defaultStore() {
       backgroundKeepAlive: true,
       desktopModeDefault: true,
       recentsLiveMode: false,
+      homeTheme: 'aurora',
       appLockEnabled: false,
       appLockSalt: '',
       appLockHash: ''
@@ -138,6 +233,7 @@ function defaultStore() {
     quickSites: JSON.parse(JSON.stringify(DEFAULT_SITES)),
     bookmarks: [],
     history: [],
+    downloadsHistory: [],
     savedTabs: [],
     savedActiveIndex: 0
   };
@@ -149,12 +245,17 @@ function loadStore() {
     if (fs.existsSync(storePath)) {
       const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
       const base = defaultStore();
+      const loadedSettings = { ...base.settings, ...(parsed.settings || {}) };
+      if (!VALID_THEMES.has(loadedSettings.homeTheme)) {
+        loadedSettings.homeTheme = 'aurora';
+      }
       return {
-        settings: { ...base.settings, ...(parsed.settings || {}) },
+        settings: loadedSettings,
         accountGroups: Array.isArray(parsed.accountGroups) ? parsed.accountGroups : base.accountGroups,
         quickSites: Array.isArray(parsed.quickSites) ? parsed.quickSites : base.quickSites,
         bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
         history: Array.isArray(parsed.history) ? parsed.history : [],
+        downloadsHistory: Array.isArray(parsed.downloadsHistory) ? parsed.downloadsHistory : [],
         savedTabs: Array.isArray(parsed.savedTabs) ? parsed.savedTabs : [],
         savedActiveIndex: typeof parsed.savedActiveIndex === 'number' ? parsed.savedActiveIndex : 0
       };
@@ -199,6 +300,84 @@ function isAdUrl(url) {
   return AD_HOST_PATTERNS.some((pattern) => lower.includes(pattern));
 }
 
+function scheduleBlockedEmit() {
+  if (emitBlockedTimer) return;
+  emitBlockedTimer = setTimeout(() => {
+    emitBlockedTimer = null;
+    emitState();
+  }, 600);
+}
+
+function persistDownloadsHistory() {
+  store.downloadsHistory = downloads
+    .filter((d) => d.state === 'completed' || d.state === 'cancelled' || d.state === 'interrupted')
+    .slice(0, 40)
+    .map((d) => ({
+      id: d.id,
+      filename: d.filename,
+      url: d.url,
+      savePath: d.savePath,
+      receivedBytes: d.receivedBytes,
+      totalBytes: d.totalBytes,
+      state: d.state,
+      isPaused: false,
+      startedAt: d.startedAt
+    }));
+  saveStore();
+}
+
+function attachDownloadListener(ses) {
+  ses.on('will-download', (_event, item) => {
+    const id = crypto.randomUUID();
+    const record = {
+      id,
+      filename: item.getFilename() || 'download',
+      url: item.getURL() || '',
+      savePath: item.getSavePath() || '',
+      receivedBytes: 0,
+      totalBytes: item.getTotalBytes() || 0,
+      state: 'progressing',
+      isPaused: false,
+      startedAt: Date.now()
+    };
+
+    downloads.unshift(record);
+    downloadItems.set(id, item);
+    if (downloads.length > 60) {
+      const removed = downloads.pop();
+      if (removed) downloadItems.delete(removed.id);
+    }
+
+    emitToast(`Downloading ${record.filename}...`);
+    emitState();
+
+    item.on('updated', (_e, state) => {
+      record.receivedBytes = item.getReceivedBytes();
+      record.totalBytes = item.getTotalBytes();
+      record.savePath = item.getSavePath() || record.savePath;
+      record.isPaused = item.isPaused();
+      record.state = state === 'interrupted' ? 'interrupted' : 'progressing';
+      emitState();
+    });
+
+    item.once('done', (_e, state) => {
+      record.receivedBytes = item.getReceivedBytes();
+      record.totalBytes = item.getTotalBytes() || record.receivedBytes;
+      record.savePath = item.getSavePath() || record.savePath;
+      record.isPaused = false;
+      record.state = state;
+      downloadItems.delete(id);
+      persistDownloadsHistory();
+      if (state === 'completed') {
+        emitToast(`Downloaded ${record.filename}`);
+      } else if (state === 'cancelled') {
+        emitToast(`Cancelled ${record.filename}`);
+      }
+      emitState();
+    });
+  });
+}
+
 function ensureSessionConfigured(partitionName) {
   if (configuredPartitions.has(partitionName)) return session.fromPartition(partitionName);
   configuredPartitions.add(partitionName);
@@ -207,6 +386,8 @@ function ensureSessionConfigured(partitionName) {
   ses.webRequest.onBeforeRequest((details, callback) => {
     if (store.settings.adBlockEnabled && details.resourceType !== 'mainFrame') {
       if (isAdUrl(details.url)) {
+        adsBlockedCount += 1;
+        scheduleBlockedEmit();
         callback({ cancel: true });
         return;
       }
@@ -214,16 +395,18 @@ function ensureSessionConfigured(partitionName) {
     callback({ cancel: false });
   });
 
-  ses.setPermissionRequestHandler((webContents, permission, callback) => {
+  ses.setPermissionRequestHandler((_webContents, permission, callback) => {
     const allow = ['notifications', 'media', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write'];
     callback(allow.includes(permission));
   });
 
+  attachDownloadListener(ses);
   return ses;
 }
 
 function serializeTab(tab) {
   const effectiveUrl = tab.url || tab.pendingUrl || '';
+  const wc = tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents : null;
   return {
     id: tab.id,
     title: tab.title || (effectiveUrl ? hostOf(effectiveUrl) : tab.isIncognito ? 'Private Tab' : 'New Tab'),
@@ -234,19 +417,19 @@ function serializeTab(tab) {
     profileLabel: tab.profileLabel,
     isDesktopMode: tab.isDesktopMode,
     isLoading: tab.isLoading,
-    canGoBack: tab.view ? tab.view.webContents.navigationHistory.canGoBack() : false,
-    canGoForward: tab.view ? tab.view.webContents.navigationHistory.canGoForward() : false,
+    isMuted: wc ? wc.isAudioMuted() : Boolean(tab.isMuted),
+    isAudible: wc ? wc.isCurrentlyAudible() : false,
+    zoomLevel: tab.zoomLevel || 0,
+    loadError: tab.loadError || '',
+    canGoBack: wc ? wc.navigationHistory.canGoBack() : false,
+    canGoForward: wc ? wc.navigationHistory.canGoForward() : false,
     favicon: tab.favicon || '',
     thumbnail: tab.thumbnail || ''
   };
 }
 
-function getGroupColor(profileId) {
-  const group = store.accountGroups.find((g) => safeProfileId(g.profileId) === safeProfileId(profileId));
-  return group ? group.colorHex : '#38BDF8';
-}
-
 function getPublicState() {
+  const activeDownloadsCount = downloads.filter((d) => d.state === 'progressing').length;
   return {
     tabs: tabs.map(serializeTab),
     activeTabId,
@@ -255,6 +438,10 @@ function getPublicState() {
     quickSites: store.quickSites,
     bookmarks: store.bookmarks,
     history: store.history,
+    downloads: downloads.slice(0, 40),
+    activeDownloadsCount,
+    adsBlockedCount,
+    isHtmlFullscreen,
     settings: {
       searchEngineUrl: store.settings.searchEngineUrl,
       adBlockEnabled: store.settings.adBlockEnabled,
@@ -262,6 +449,7 @@ function getPublicState() {
       backgroundKeepAlive: store.settings.backgroundKeepAlive,
       desktopModeDefault: store.settings.desktopModeDefault,
       recentsLiveMode: store.settings.recentsLiveMode,
+      homeTheme: store.settings.homeTheme || 'aurora',
       appLockEnabled: Boolean(store.settings.appLockEnabled && store.settings.appLockHash)
     },
     isLocked: Boolean(store.settings.appLockEnabled && store.settings.appLockHash && !isSessionUnlocked),
@@ -290,7 +478,8 @@ function persistTabs() {
       profileId: tab.profileId,
       profileLabel: tab.profileLabel,
       isDesktopMode: tab.isDesktopMode,
-      showingHome: tab.showingHome
+      showingHome: tab.showingHome,
+      zoomLevel: tab.zoomLevel || 0
     });
   }
   store.savedTabs = saved;
@@ -306,8 +495,8 @@ function addHistoryEntry(title, url) {
     url,
     timestamp: Date.now()
   });
-  if (store.history.length > 150) {
-    store.history = store.history.slice(0, 150);
+  if (store.history.length > 200) {
+    store.history = store.history.slice(0, 200);
   }
   saveStore();
 }
@@ -319,9 +508,9 @@ function getActiveTab() {
 function syncViewBounds() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const contentBounds = mainWindow.getContentBounds();
+  const topOffset = isHtmlFullscreen ? 0 : TOP_BAR_HEIGHT + (isFindBarOpen ? FIND_BAR_HEIGHT : 0);
   const width = Math.max(0, contentBounds.width);
-  const height = Math.max(0, contentBounds.height - TOP_BAR_HEIGHT);
-  const active = getActiveTab();
+  const height = Math.max(0, contentBounds.height - topOffset);
   const locked = Boolean(store.settings.appLockEnabled && store.settings.appLockHash && !isSessionUnlocked);
 
   for (const tab of tabs) {
@@ -329,12 +518,13 @@ function syncViewBounds() {
     const shouldShow =
       tab.id === activeTabId &&
       !tab.showingHome &&
+      !tab.loadError &&
       Boolean(tab.url || tab.pendingUrl) &&
       !isOverlayOpen &&
       !locked;
 
     if (shouldShow) {
-      tab.view.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width, height });
+      tab.view.setBounds({ x: 0, y: topOffset, width, height });
       tab.view.setVisible(true);
     } else {
       tab.view.setVisible(false);
@@ -344,7 +534,7 @@ function syncViewBounds() {
 
 async function captureTabThumbnail(tab) {
   if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return '';
-  if (!tab.url || tab.url === 'about:blank') return '';
+  if (!tab.url || tab.url === 'about:blank' || tab.loadError) return '';
   try {
     const img = await tab.view.webContents.capturePage();
     if (!img || img.isEmpty()) return tab.thumbnail || '';
@@ -355,6 +545,229 @@ async function captureTabThumbnail(tab) {
   } catch {
     return tab.thumbnail || '';
   }
+}
+
+function buildContextMenu(tab, params) {
+  const wc = tab.view.webContents;
+  const template = [];
+
+  if (params.linkURL && isAllowedWebUrl(params.linkURL)) {
+    template.push(
+      {
+        label: 'Open Link in New Tab',
+        click: () =>
+          createTab({
+            url: params.linkURL,
+            isIncognito: tab.isIncognito,
+            profileId: tab.profileId,
+            profileLabel: tab.profileLabel,
+            isDesktopMode: tab.isDesktopMode,
+            switchToTab: false
+          })
+      },
+      {
+        label: 'Open Link in Private Tab',
+        click: () =>
+          createTab({
+            url: params.linkURL,
+            isIncognito: true,
+            profileId: tab.profileId,
+            profileLabel: 'Private',
+            isDesktopMode: tab.isDesktopMode,
+            switchToTab: true
+          })
+      },
+      {
+        label: 'Copy Link Address',
+        click: () => {
+          clipboard.writeText(params.linkURL);
+          emitToast('Link copied');
+        }
+      },
+      { type: 'separator' }
+    );
+  }
+
+  if (params.mediaType === 'image' && params.srcURL) {
+    template.push(
+      {
+        label: 'Open Image in New Tab',
+        click: () => {
+          if (isAllowedWebUrl(params.srcURL)) {
+            createTab({
+              url: params.srcURL,
+              isIncognito: tab.isIncognito,
+              profileId: tab.profileId,
+              profileLabel: tab.profileLabel,
+              switchToTab: true
+            });
+          }
+        }
+      },
+      {
+        label: 'Save Image As...',
+        click: () => {
+          wc.downloadURL(params.srcURL);
+        }
+      },
+      {
+        label: 'Copy Image Address',
+        click: () => {
+          clipboard.writeText(params.srcURL);
+          emitToast('Image URL copied');
+        }
+      },
+      { type: 'separator' }
+    );
+  }
+
+  if (params.isEditable) {
+    template.push(
+      { role: 'undo' },
+      { role: 'redo' },
+      { type: 'separator' },
+      { role: 'cut' },
+      { role: 'copy' },
+      { role: 'paste' },
+      { role: 'selectAll' },
+      { type: 'separator' }
+    );
+  } else if (params.selectionText) {
+    template.push(
+      { role: 'copy' },
+      {
+        label: `Search for "${params.selectionText.slice(0, 24)}${params.selectionText.length > 24 ? '...' : ''}"`,
+        click: () =>
+          createTab({
+            url: resolveInputToUrl(params.selectionText),
+            isIncognito: tab.isIncognito,
+            profileId: tab.profileId,
+            profileLabel: tab.profileLabel,
+            switchToTab: true
+          })
+      },
+      { type: 'separator' }
+    );
+  }
+
+  template.push(
+    {
+      label: 'Back',
+      enabled: wc.navigationHistory.canGoBack(),
+      click: () => wc.navigationHistory.goBack()
+    },
+    {
+      label: 'Forward',
+      enabled: wc.navigationHistory.canGoForward(),
+      click: () => wc.navigationHistory.goForward()
+    },
+    {
+      label: 'Reload',
+      click: () => wc.reload()
+    },
+    { type: 'separator' },
+    {
+      label: wc.isAudioMuted() ? 'Unmute Tab' : 'Mute Tab',
+      click: () => {
+        const nextMuted = !wc.isAudioMuted();
+        wc.setAudioMuted(nextMuted);
+        tab.isMuted = nextMuted;
+        emitState();
+      }
+    },
+    {
+      label: 'Copy Page URL',
+      click: () => {
+        clipboard.writeText(wc.getURL() || tab.url || '');
+        emitToast('Page URL copied');
+      }
+    },
+    {
+      label: 'Open in External Browser',
+      click: () => {
+        const target = wc.getURL() || tab.url;
+        if (isAllowedWebUrl(target)) {
+          shell.openExternal(target).catch(() => {});
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Inspect Element',
+      click: () => wc.inspectElement(params.x, params.y)
+    }
+  );
+
+  return Menu.buildFromTemplate(template);
+}
+
+function forwardKeyboardShortcutsToRenderer(wc) {
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const key = String(input.key || '').toLowerCase();
+    const ctrl = input.control || input.meta;
+
+    if (ctrl && !input.shift && key === 't') {
+      event.preventDefault();
+      emitShortcut('new-tab');
+    } else if (ctrl && input.shift && key === 'n') {
+      event.preventDefault();
+      emitShortcut('new-private-tab');
+    } else if (ctrl && input.shift && key === 't') {
+      event.preventDefault();
+      emitShortcut('toggle-recents');
+    } else if (ctrl && !input.shift && key === 'w') {
+      event.preventDefault();
+      emitShortcut('close-tab');
+    } else if (ctrl && !input.shift && key === 'l') {
+      event.preventDefault();
+      emitShortcut('focus-url');
+    } else if (ctrl && !input.shift && key === 'f') {
+      event.preventDefault();
+      emitShortcut('open-find');
+    } else if (ctrl && !input.shift && key === 'j') {
+      event.preventDefault();
+      emitShortcut('open-downloads');
+    } else if (ctrl && !input.shift && key === 'h') {
+      event.preventDefault();
+      emitShortcut('open-history');
+    } else if (ctrl && !input.shift && key === 'b') {
+      event.preventDefault();
+      emitShortcut('open-bookmarks');
+    } else if (ctrl && !input.shift && key === 'r') {
+      event.preventDefault();
+      emitShortcut('reload');
+    } else if (key === 'f5') {
+      event.preventDefault();
+      emitShortcut('reload');
+    } else if (key === 'f11') {
+      event.preventDefault();
+      emitShortcut('toggle-fullscreen');
+    } else if (ctrl && (key === '=' || key === '+')) {
+      event.preventDefault();
+      emitShortcut('zoom-in');
+    } else if (ctrl && key === '-') {
+      event.preventDefault();
+      emitShortcut('zoom-out');
+    } else if (ctrl && key === '0') {
+      event.preventDefault();
+      emitShortcut('zoom-reset');
+    } else if (ctrl && !input.shift && key === 'm') {
+      event.preventDefault();
+      emitShortcut('toggle-mute');
+    } else if (ctrl && key === 'tab') {
+      event.preventDefault();
+      emitShortcut(input.shift ? 'prev-tab' : 'next-tab');
+    } else if (input.alt && key === 'arrowleft') {
+      event.preventDefault();
+      emitShortcut('back');
+    } else if (input.alt && key === 'arrowright') {
+      event.preventDefault();
+      emitShortcut('forward');
+    } else if (key === 'escape') {
+      emitShortcut('escape');
+    }
+  });
 }
 
 function createTabWebView(tab) {
@@ -376,6 +789,16 @@ function createTabWebView(tab) {
 
   const wc = view.webContents;
   wc.setUserAgent(tab.isDesktopMode ? DESKTOP_UA : MOBILE_UA);
+  if (tab.zoomLevel) {
+    wc.setZoomLevel(tab.zoomLevel);
+  }
+
+  forwardKeyboardShortcutsToRenderer(wc);
+
+  wc.on('context-menu', (_e, params) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    buildContextMenu(tab, params).popup({ window: mainWindow });
+  });
 
   wc.on('did-start-loading', () => {
     tab.isLoading = true;
@@ -391,9 +814,21 @@ function createTabWebView(tab) {
     }, 350);
   });
 
+  wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // Ignore aborted loads
+    tab.isLoading = false;
+    tab.loadError = `${errorDescription || 'Unable to load page'} (Code ${errorCode})`;
+    if (validatedURL && isAllowedWebUrl(validatedURL)) {
+      tab.url = validatedURL;
+    }
+    syncViewBounds();
+    emitState();
+  });
+
   wc.on('did-navigate', (_e, url) => {
     if (isAllowedWebUrl(url) && url !== 'about:blank') {
       tab.url = url;
+      tab.loadError = '';
       if (!tab.isIncognito) {
         addHistoryEntry(tab.title, url);
         persistTabs();
@@ -405,6 +840,7 @@ function createTabWebView(tab) {
   wc.on('did-navigate-in-page', (_e, url, isMainFrame) => {
     if (isMainFrame && isAllowedWebUrl(url) && url !== 'about:blank') {
       tab.url = url;
+      tab.loadError = '';
       if (!tab.isIncognito) persistTabs();
       emitState();
     }
@@ -426,8 +862,39 @@ function createTabWebView(tab) {
     }
   });
 
+  wc.on('media-started-playing', () => emitState());
+  wc.on('media-paused', () => emitState());
+
+  wc.on('enter-html-full-screen', () => {
+    isHtmlFullscreen = true;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setFullScreen(true);
+    }
+    syncViewBounds();
+    emitState();
+  });
+
+  wc.on('leave-html-full-screen', () => {
+    isHtmlFullscreen = false;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setFullScreen(false);
+    }
+    syncViewBounds();
+    emitState();
+  });
+
+  wc.on('found-in-page', (_e, result) => {
+    if (mainWindow && !mainWindow.isDestroyed() && tab.id === activeTabId) {
+      mainWindow.webContents.send('turbo:find-result', {
+        activeMatchOrdinal: result.activeMatchOrdinal || 0,
+        matches: result.matches || 0,
+        finalUpdate: Boolean(result.finalUpdate)
+      });
+    }
+  });
+
   wc.setWindowOpenHandler(({ url, disposition }) => {
-    if (url && url.startsWith('mailto:')) {
+    if (isSafeExternalUrl(url)) {
       shell.openExternal(url).catch(() => {});
       return { action: 'deny' };
     }
@@ -435,6 +902,7 @@ function createTabWebView(tab) {
       return { action: 'deny' };
     }
     if (store.settings.popupBlockEnabled && disposition === 'new-window') {
+      emitToast('Pop-up blocked');
       return { action: 'deny' };
     }
     createTab({
@@ -449,7 +917,7 @@ function createTabWebView(tab) {
   });
 
   wc.on('will-navigate', (event, url) => {
-    if (url.startsWith('mailto:')) {
+    if (isSafeExternalUrl(url)) {
       event.preventDefault();
       shell.openExternal(url).catch(() => {});
       return;
@@ -476,6 +944,7 @@ function ensureTabLoaded(tab) {
     const target = tab.pendingUrl;
     tab.pendingUrl = '';
     tab.url = target;
+    tab.loadError = '';
     tab.view.webContents.loadURL(target).catch(() => {});
   }
 }
@@ -491,7 +960,8 @@ function createTab(opts = {}) {
     isDesktopMode = store.settings.desktopModeDefault,
     showingHome = null,
     switchToTab = true,
-    loadImmediately = true
+    loadImmediately = true,
+    zoomLevel = 0
   } = opts;
 
   const hasUrl = Boolean(url && isAllowedWebUrl(url) && url !== 'about:blank');
@@ -506,6 +976,9 @@ function createTab(opts = {}) {
     profileLabel: String(profileLabel || ''),
     isDesktopMode: Boolean(isDesktopMode),
     isLoading: false,
+    isMuted: false,
+    zoomLevel: typeof zoomLevel === 'number' ? zoomLevel : 0,
+    loadError: '',
     favicon: '',
     thumbnail: '',
     view: null
@@ -533,7 +1006,7 @@ function createTab(opts = {}) {
 
 function switchTab(tabId) {
   const prev = getActiveTab();
-  if (prev && prev.url && !prev.showingHome) {
+  if (prev && prev.url && !prev.showingHome && !prev.loadError) {
     captureTabThumbnail(prev).catch(() => {});
   }
   const target = tabs.find((t) => t.id === tabId);
@@ -606,8 +1079,6 @@ function openShortcutSite(siteId) {
   const resolvedLabel = group && !group.isOther ? group.name : site.profileLabel || '';
   const active = getActiveTab();
 
-  // Only reuse active tab if it is completely blank & matches the same account profile.
-  // Otherwise open a dedicated tab so Back returns straight to Home (never to a previous app!).
   const canReuse =
     active &&
     !active.isIncognito &&
@@ -620,6 +1091,7 @@ function openShortcutSite(siteId) {
     active.url = targetUrl;
     active.title = site.name || hostOf(targetUrl);
     active.showingHome = false;
+    active.loadError = '';
     active.thumbnail = '';
     active.view.webContents.loadURL(targetUrl).catch(() => {});
     persistTabs();
@@ -659,6 +1131,7 @@ function restoreSavedTabs() {
       profileLabel: item.profileLabel || '',
       isDesktopMode: typeof item.isDesktopMode === 'boolean' ? item.isDesktopMode : store.settings.desktopModeDefault,
       showingHome: hasUrl ? Boolean(item.showingHome) : true,
+      zoomLevel: typeof item.zoomLevel === 'number' ? item.zoomLevel : 0,
       switchToTab: isTarget,
       loadImmediately: isTarget && hasUrl
     });
@@ -678,6 +1151,7 @@ function registerIpc() {
     active.url = targetUrl;
     active.title = hostOf(targetUrl) || targetUrl;
     active.showingHome = false;
+    active.loadError = '';
     active.thumbnail = '';
     active.view.webContents.loadURL(targetUrl).catch(() => {});
     if (!active.isIncognito) persistTabs();
@@ -694,6 +1168,13 @@ function registerIpc() {
   ipcMain.handle('turbo:go-back', () => {
     const active = getActiveTab();
     if (!active) return;
+    if (!active.showingHome && active.loadError) {
+      active.loadError = '';
+      active.showingHome = true;
+      syncViewBounds();
+      emitState();
+      return;
+    }
     if (!active.showingHome && active.view && active.view.webContents.navigationHistory.canGoBack()) {
       active.view.webContents.navigationHistory.goBack();
     } else if (!active.showingHome && (active.url || active.pendingUrl)) {
@@ -715,10 +1196,17 @@ function registerIpc() {
 
   ipcMain.handle('turbo:reload', () => {
     const active = getActiveTab();
-    if (active && active.view && (active.url || active.pendingUrl)) {
+    if (active && (active.url || active.pendingUrl)) {
       active.showingHome = false;
+      active.loadError = '';
       ensureTabLoaded(active);
-      active.view.webContents.reload();
+      if (active.view && !active.view.webContents.isDestroyed()) {
+        if (active.view.webContents.getURL()) {
+          active.view.webContents.reload();
+        } else if (active.url) {
+          active.view.webContents.loadURL(active.url).catch(() => {});
+        }
+      }
       syncViewBounds();
       emitState();
     }
@@ -787,14 +1275,79 @@ function registerIpc() {
     return active.isDesktopMode;
   });
 
+  ipcMain.handle('turbo:toggle-mute-tab', (_e, tabId) => {
+    const target = tabId ? tabs.find((t) => t.id === tabId) : getActiveTab();
+    if (!target) return false;
+    const nextMuted = !(target.view && !target.view.webContents.isDestroyed() ? target.view.webContents.isAudioMuted() : target.isMuted);
+    target.isMuted = nextMuted;
+    if (target.view && !target.view.webContents.isDestroyed()) {
+      target.view.webContents.setAudioMuted(nextMuted);
+    }
+    emitState();
+    return nextMuted;
+  });
+
+  ipcMain.handle('turbo:zoom-tab', (_e, direction) => {
+    const active = getActiveTab();
+    if (!active || !active.view || active.view.webContents.isDestroyed()) return 100;
+    let level = active.zoomLevel || 0;
+    if (direction === 'in') level = Math.min(3, +(level + 0.5).toFixed(2));
+    else if (direction === 'out') level = Math.max(-2, +(level - 0.5).toFixed(2));
+    else level = 0;
+    active.zoomLevel = level;
+    active.view.webContents.setZoomLevel(level);
+    if (!active.isIncognito) persistTabs();
+    emitState();
+    return Math.round(Math.pow(1.2, level) * 100);
+  });
+
+  ipcMain.handle('turbo:toggle-fullscreen', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const next = !mainWindow.isFullScreen();
+    isHtmlFullscreen = next;
+    mainWindow.setFullScreen(next);
+    syncViewBounds();
+    emitState();
+    return next;
+  });
+
+  ipcMain.handle('turbo:find-in-page', (_e, query, opts = {}) => {
+    const active = getActiveTab();
+    if (!active || !active.view || active.view.webContents.isDestroyed()) return false;
+    const cleaned = String(query || '').trim();
+    if (!cleaned) {
+      active.view.webContents.stopFindInPage('clearSelection');
+      return false;
+    }
+    active.view.webContents.findInPage(cleaned, {
+      forward: opts.forward !== false,
+      findNext: Boolean(opts.findNext)
+    });
+    return true;
+  });
+
+  ipcMain.handle('turbo:stop-find-in-page', () => {
+    const active = getActiveTab();
+    if (active && active.view && !active.view.webContents.isDestroyed()) {
+      active.view.webContents.stopFindInPage('clearSelection');
+    }
+    return true;
+  });
+
   ipcMain.handle('turbo:set-overlay-open', (_e, open) => {
     isOverlayOpen = Boolean(open);
     syncViewBounds();
     return true;
   });
 
+  ipcMain.handle('turbo:set-find-open', (_e, open) => {
+    isFindBarOpen = Boolean(open);
+    syncViewBounds();
+    return true;
+  });
+
   ipcMain.handle('turbo:refresh-thumbnails', async () => {
-    const targets = tabs.filter((t) => t.url && t.url !== 'about:blank');
+    const targets = tabs.filter((t) => t.url && t.url !== 'about:blank' && !t.loadError);
     for (const tab of targets) {
       if (store.settings.recentsLiveMode) {
         ensureTabLoaded(tab);
@@ -802,6 +1355,49 @@ function registerIpc() {
       await captureTabThumbnail(tab);
     }
     emitState();
+    return true;
+  });
+
+  ipcMain.handle('turbo:download-action', async (_e, id, action) => {
+    const record = downloads.find((d) => d.id === id);
+    const liveItem = downloadItems.get(id);
+    if (!record) return false;
+
+    if (action === 'pause' && liveItem) {
+      if (liveItem.isPaused()) liveItem.resume();
+      else liveItem.pause();
+      record.isPaused = liveItem.isPaused();
+      emitState();
+      return true;
+    }
+    if (action === 'cancel' && liveItem) {
+      liveItem.cancel();
+      return true;
+    }
+    if (action === 'open' && record.savePath && fs.existsSync(record.savePath)) {
+      await shell.openPath(record.savePath);
+      return true;
+    }
+    if (action === 'reveal' && record.savePath && fs.existsSync(record.savePath)) {
+      shell.showItemInFolder(record.savePath);
+      return true;
+    }
+    return false;
+  });
+
+  ipcMain.handle('turbo:clear-downloads', () => {
+    for (let i = downloads.length - 1; i >= 0; i -= 1) {
+      if (downloads[i].state !== 'progressing') {
+        downloads.splice(i, 1);
+      }
+    }
+    persistDownloadsHistory();
+    emitState();
+    return true;
+  });
+
+  ipcMain.handle('turbo:open-downloads-folder', async () => {
+    await shell.openPath(app.getPath('downloads'));
     return true;
   });
 
@@ -841,7 +1437,6 @@ function registerIpc() {
       store.accountGroups = store.accountGroups.map((g) =>
         g.id === groupData.id ? { ...g, name, colorHex } : g
       );
-      // Keep profileLabel synced on shortcuts inside this group
       store.quickSites = store.quickSites.map((s) =>
         s.groupId === groupData.id ? { ...s, profileLabel: name } : s
       );
@@ -861,6 +1456,21 @@ function registerIpc() {
     saveStore();
     emitState();
     return true;
+  });
+
+  ipcMain.handle('turbo:clear-group-cookies', async (_e, groupId) => {
+    const group = store.accountGroups.find((g) => g.id === groupId);
+    if (!group) return false;
+    const partitionName = `persist:${safeProfileId(group.profileId)}`;
+    try {
+      const ses = session.fromPartition(partitionName);
+      await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'cachestorage', 'indexdb'] });
+      await ses.clearCache();
+      emitToast(`Cleared session for ${group.name}`);
+      return true;
+    } catch {
+      return false;
+    }
   });
 
   ipcMain.handle('turbo:save-site', (_e, siteData) => {
@@ -938,10 +1548,12 @@ function registerIpc() {
       'popupBlockEnabled',
       'backgroundKeepAlive',
       'desktopModeDefault',
-      'recentsLiveMode'
+      'recentsLiveMode',
+      'homeTheme'
     ];
     for (const key of allowedKeys) {
       if (key in partial) {
+        if (key === 'homeTheme' && !VALID_THEMES.has(partial[key])) continue;
         store.settings[key] = partial[key];
       }
     }
@@ -998,8 +1610,8 @@ function createWindow() {
   Menu.setApplicationMenu(null);
 
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: 1320,
+    height: 840,
     minWidth: 820,
     minHeight: 560,
     title: 'TurboBrowser',
@@ -1019,7 +1631,13 @@ function createWindow() {
   mainWindow.on('maximize', syncViewBounds);
   mainWindow.on('unmaximize', syncViewBounds);
   mainWindow.on('enter-full-screen', syncViewBounds);
-  mainWindow.on('leave-full-screen', syncViewBounds);
+  mainWindow.on('leave-full-screen', () => {
+    if (isHtmlFullscreen) {
+      isHtmlFullscreen = false;
+      emitState();
+    }
+    syncViewBounds();
+  });
 
   mainWindow.on('close', () => {
     persistTabs();
@@ -1039,25 +1657,34 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  store = loadStore();
-  isSessionUnlocked = !(store.settings.appLockEnabled && store.settings.appLockHash);
-  registerIpc();
-  createWindow();
+if (gotSingleInstanceLock) {
+  app.whenReady().then(() => {
+    store = loadStore();
+    if (Array.isArray(store.downloadsHistory)) {
+      downloads.push(...store.downloadsHistory.slice(0, 40));
+    }
+    isSessionUnlocked = !(store.settings.appLockEnabled && store.settings.appLockHash);
+    registerIpc();
+    createWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on('before-quit', () => {
+    persistTabs();
+    persistDownloadsHistory();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
     }
   });
-});
+}
 
-app.on('before-quit', () => {
-  persistTabs();
-});
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+// Keep unused reference lint-safe
+void escapeHtml;

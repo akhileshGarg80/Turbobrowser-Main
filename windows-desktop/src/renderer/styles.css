@@ -9,6 +9,7 @@
   --accent-strong: #0ea5e9;
   --danger: #ef4444;
   --private: #9333ea;
+  --success: #22c55e;
 }
 
 * {
@@ -41,22 +42,28 @@ body {
   height: 52px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 0 12px;
   background: #0d1526;
   border-bottom: 1px solid var(--border);
   z-index: 40;
 }
 
+body.fullscreen .topbar,
+body.fullscreen .find-bar {
+  display: none;
+}
+
 .nav-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .icon-btn,
 .omni-btn,
 .corner-btn {
+  position: relative;
   width: 34px;
   height: 34px;
   border: none;
@@ -68,6 +75,13 @@ body {
   justify-content: center;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
+}
+
+.icon-btn.small {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  font-size: 13px;
 }
 
 .icon-btn:hover,
@@ -98,6 +112,37 @@ body {
   color: var(--accent);
 }
 
+.shield-btn.active {
+  color: var(--success);
+}
+
+.badge-count {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 14px;
+  text-align: center;
+}
+
+.badge-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px #0d1526;
+}
+
 .omnibox {
   flex: 1;
   height: 36px;
@@ -106,8 +151,8 @@ body {
   border: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 8px 0 10px;
+  gap: 4px;
+  padding: 0 6px 0 10px;
   transition: border-color 0.15s ease;
 }
 
@@ -181,7 +226,50 @@ body {
   opacity: 1;
 }
 
-/* Home Screen */
+/* Find in Page Bar (44px tall) */
+.find-bar {
+  position: fixed;
+  top: 52px;
+  left: 0;
+  right: 0;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 14px;
+  background: #101a2e;
+  border-bottom: 1px solid var(--border);
+  z-index: 39;
+}
+
+.find-bar input {
+  width: 260px;
+  max-width: 55vw;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #0b1324;
+  color: #f8fafc;
+  font-size: 12.5px;
+  outline: none;
+  user-select: text;
+}
+
+.find-bar input:focus {
+  border-color: var(--accent);
+}
+
+.find-count {
+  min-width: 48px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Home Screen Themes */
 .home-screen {
   position: fixed;
   top: 52px;
@@ -191,6 +279,23 @@ body {
   overflow-y: auto;
   background: radial-gradient(circle at 50% 0%, #13203d 0%, var(--bg) 52%);
   padding: 20px 24px 40px;
+}
+
+body.find-open .home-screen,
+body.find-open .error-screen {
+  top: 96px;
+}
+
+body[data-theme="cosmic"] .home-screen {
+  background: radial-gradient(circle at 20% 0%, #3b1d5e 0%, #121029 45%, #090b16 100%);
+}
+
+body[data-theme="ocean"] .home-screen {
+  background: radial-gradient(circle at 80% 0%, #0f4c5c 0%, #0c2235 45%, #07121e 100%);
+}
+
+body[data-theme="carbon"] .home-screen {
+  background: linear-gradient(180deg, #111318 0%, #090a0d 100%);
 }
 
 .home-corner-actions {
@@ -217,7 +322,7 @@ body {
 }
 
 .home-inner {
-  max-width: 940px;
+  max-width: 960px;
   margin: 0 auto;
 }
 
@@ -283,7 +388,8 @@ body {
 .group-card {
   margin-top: -1px;
   padding: 14px;
-  background: rgba(14, 21, 35, 0.94);
+  background: rgba(14, 21, 35, 0.9);
+  backdrop-filter: blur(8px);
   border: 1px solid var(--group-color, #0ea5e9);
   border-radius: 0 18px 18px 18px;
   overflow-x: auto;
@@ -307,7 +413,7 @@ body {
 }
 
 .app-cell:hover {
-  background: rgba(148, 163, 184, 0.08);
+  background: rgba(148, 163, 184, 0.1);
 }
 
 .app-cell.dragging {
@@ -421,6 +527,62 @@ body {
   color: #64748b;
 }
 
+/* Error / Offline Screen */
+.error-screen {
+  position: fixed;
+  top: 52px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: #0b1120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 35;
+}
+
+.error-card {
+  width: 420px;
+  max-width: 92vw;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 28px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.error-badge {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+  font-weight: 800;
+}
+
+.error-card p {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.error-url {
+  max-width: 100%;
+  font-size: 11.5px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Recents / Tab Overview Carousel */
 .overlay {
   position: fixed;
@@ -473,7 +635,7 @@ body {
 .tab-card-header {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 0 4px;
 }
 
@@ -504,6 +666,22 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: pointer;
+}
+
+.tab-card-action {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(148, 163, 184, 0.14);
+  color: #e2e8f0;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.tab-card-action:hover {
+  background: rgba(56, 189, 248, 0.25);
+  color: #fff;
 }
 
 .tab-card-close {
@@ -682,6 +860,35 @@ body {
   color: #fff;
 }
 
+/* Downloads Progress Bar */
+.dl-progress {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+  margin-top: 5px;
+}
+
+.dl-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.dl-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dl-actions .secondary-btn,
+.dl-actions .danger-btn {
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
 /* Modals */
 .modal-backdrop {
   position: fixed;
@@ -695,7 +902,7 @@ body {
 }
 
 .modal-card {
-  width: 480px;
+  width: 520px;
   max-width: 94vw;
   max-height: 82vh;
   background: #0f172a;

@@ -9,7 +9,9 @@ interface GithubGuidePanelProps {
   accentColor: string;
   siteCount: number;
   onDownloadZip: () => void;
+  onDownloadWindowsZip: () => void;
   isExporting: boolean;
+  isExportingWindows: boolean;
 }
 
 const BUILD_STEPS = [
@@ -53,7 +55,9 @@ export function GithubGuidePanel({
   accentColor,
   siteCount,
   onDownloadZip,
+  onDownloadWindowsZip,
   isExporting,
+  isExportingWindows,
 }: GithubGuidePanelProps) {
   const [checkedSteps, setCheckedSteps] = useState<string[]>([]);
   const [heroFailed, setHeroFailed] = useState(false);
@@ -83,30 +87,84 @@ export function GithubGuidePanel({
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B0F17]/90 via-[#0B0F17]/35 to-transparent" />
           <div className="absolute bottom-0 left-0 right-0 p-5">
             <h2 className="font-display text-2xl font-bold tracking-tight text-white [text-wrap:balance]">
-              AI Studio → GitHub → {appName || 'TurboBrowser'} APK
+              AI Studio → GitHub → {appName || 'TurboBrowser'} APK &amp; Windows EXE
             </h2>
             <p className="mt-1 text-xs text-slate-300 tabular-nums">
-              {packageId} · {siteCount} pre-loaded sites · Gradle 8.7 Cloud Build
+              {packageId} · {siteCount} pre-loaded sites · Cloud Actions Builds
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-4 p-5">
           <p className="max-w-xl text-sm text-slate-600 dark:text-slate-400">
-            आपका पूरा Android Kotlin ब्राउज़र प्रोजेक्ट इसी रिपॉजिटरी के{' '}
+            आपका Android प्रोजेक्ट{' '}
             <code className="font-mono text-xs text-slate-900 dark:text-slate-200">android-project/</code>{' '}
-            फ़ोल्डर में पहले से तैयार है।
+            और Windows Desktop v2.0 प्रोजेक्ट{' '}
+            <code className="font-mono text-xs text-slate-900 dark:text-slate-200">windows-desktop/</code>{' '}
+            दोनों तैयार हैं।
           </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onDownloadWindowsZip}
+              disabled={isExportingWindows}
+              className="inline-flex h-10 items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 text-xs font-semibold text-sky-600 transition-colors hover:bg-sky-500/20 active:scale-[0.98] disabled:opacity-60 dark:text-sky-300"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isExportingWindows ? 'Preparing...' : 'Download Windows EXE ZIP'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadZip}
+              disabled={isExporting}
+              style={{ backgroundColor: accentColor }}
+              className="inline-flex h-10 items-center gap-2 rounded-lg px-4 text-xs font-semibold text-white transition-transform hover:opacity-95 active:scale-[0.98] disabled:opacity-60"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isExporting ? 'Preparing...' : 'Download APK ZIP'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Windows Desktop v2.0 Direct Actions Card */}
+      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131A26]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div>
+            <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+              Windows EXE v2.0 — Direct GitHub Actions &amp; Releases
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Setup Installer + Portable .exe + SHA-256 checksums — सीधे Releases व Artifacts से डाउनलोड करें
+            </p>
+          </div>
           <button
             type="button"
-            onClick={onDownloadZip}
-            disabled={isExporting}
+            onClick={onDownloadWindowsZip}
+            disabled={isExportingWindows}
             style={{ backgroundColor: accentColor }}
-            className="inline-flex h-10 items-center gap-2 rounded-lg px-4 text-xs font-semibold text-white transition-transform hover:opacity-95 active:scale-[0.98] disabled:opacity-60"
+            className="inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs font-semibold text-white transition-transform hover:opacity-95 active:scale-[0.98] disabled:opacity-60"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isExporting ? 'Preparing...' : 'Download Ready ZIP'}</span>
+            <span>{isExportingWindows ? 'Exporting...' : 'Windows ZIP'}</span>
           </button>
+        </div>
+        <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
+          <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+            <div className="font-semibold text-slate-900 dark:text-white">Included in Windows v2.0</div>
+            <p>• Downloads Manager (Ctrl+J) with Pause / Cancel / Open</p>
+            <p>• Right-click menu (New Tab, Private Tab, Save Image, Inspect)</p>
+            <p>• Find in Page (Ctrl+F), Zoom (Ctrl +/-/0) &amp; Audio Mute (Ctrl+M)</p>
+            <p>• YouTube HTML5 Fullscreen (F11) &amp; 60+ Ad-Block Shield</p>
+            <p>• Per-account Logout/Cookie Clear &amp; 4 Home Themes</p>
+          </div>
+          <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+            <div className="font-semibold text-slate-900 dark:text-white">Direct Download Steps</div>
+            <p>1. GitHub पर <code className="font-mono text-[11px]">windows-desktop/</code> और <code className="font-mono text-[11px]">.github/workflows/build-windows-exe.yml</code> push करें।</p>
+            <p>2. <strong>Actions → Build TurboBrowser Windows EXE → Run workflow</strong> चलाएँ।</p>
+            <p>3. Build पूरा होते ही <strong>Releases → windows-latest</strong> से सीधे <strong>Setup.exe</strong> या <strong>Portable.exe</strong> डाउनलोड करें।</p>
+            <p>4. या <strong>Actions → Artifacts → TurboBrowser-Windows-EXE</strong> से डाउनलोड करें (90 दिन तक सुरक्षित)।</p>
+          </div>
         </div>
       </div>
 

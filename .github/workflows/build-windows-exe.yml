@@ -3,14 +3,44 @@ name: Build TurboBrowser Windows EXE
 on:
   push:
     branches: [ "main", "master" ]
+    tags: [ "v*" ]
     paths:
       - "windows-desktop/**"
       - ".github/workflows/build-windows-exe.yml"
   workflow_dispatch:
+    inputs:
+      build_target:
+        description: "Choose EXE output format"
+        required: true
+        type: choice
+        default: "both"
+        options:
+          - both
+          - installer
+          - portable
+      publish_release:
+        description: "Publish direct EXE download links to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom release tag (leave empty for windows-latest)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-exe-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-windows-exe:
+    name: Build Windows x64 EXE
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -19,26 +49,117 @@ jobs:
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: "20"
+
+      - name: Cache Electron & electron-builder binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('windows-desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
 
       - name: Install Windows Desktop dependencies
         working-directory: windows-desktop
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: Verify JS syntax
         working-directory: windows-desktop
         run: npm run check
 
-      - name: Build Windows Installer & Portable EXE
+      - name: Determine build command
+        id: meta
+        shell: pwsh
+        run: |
+          $target = "${{ github.event.inputs.build_target }}"
+          if ([string]::IsNullOrWhiteSpace($target)) { $target = "both" }
+          $cmd = switch ($target) {
+            "installer" { "npm run build:installer" }
+            "portable"  { "npm run build:portable" }
+            default     { "npm run build:win" }
+          }
+          "build_cmd=$cmd" >> $env:GITHUB_OUTPUT
+
+          $version = (Get-Content "windows-desktop/package.json" -Raw | ConvertFrom-Json).version
+          "app_version=$version" >> $env:GITHUB_OUTPUT
+
+          $tag = "${{ github.event.inputs.release_tag }}".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            if ("${{ github.ref }}" -like "refs/tags/*") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $tag = "windows-latest"
+            }
+          }
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+
+          $shouldRelease = "${{ github.event.inputs.publish_release }}"
+          if ([string]::IsNullOrWhiteSpace($shouldRelease)) {
+            $shouldRelease = "true"
+          }
+          "publish_release=$shouldRelease" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows EXE
         working-directory: windows-desktop
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run build:win
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ${{ steps.meta.outputs.build_cmd }}
 
-      - name: Upload TurboBrowser Windows EXE
+      - name: Generate SHA-256 checksums & build summary
+        shell: pwsh
+        run: |
+          $dist = "windows-desktop/dist"
+          $exes = Get-ChildItem -Path $dist -Filter "*.exe" | Sort-Object Name
+          if ($exes.Count -eq 0) {
+            throw "No .exe files were generated in $dist"
+          }
+
+          $checksumLines = @()
+          $md = @()
+          $md += "## TurboBrowser Windows EXE v${{ steps.meta.outputs.app_version }}"
+          $md += ""
+          $md += "| File | Size | SHA-256 |"
+          $md += "|---|---|---|"
+
+          foreach ($f in $exes) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $sizeMb = [Math]::Round($f.Length / 1MB, 2)
+            $checksumLines += "$hash  $($f.Name)"
+            $md += "| ``$($f.Name)`` | ${sizeMb} MB | ``$hash`` |"
+          }
+
+          $checksumLines | Set-Content -Path "$dist/SHA256SUMS.txt" -Encoding UTF8
+          $md += ""
+          $md += "Download directly from **Actions → Artifacts (`TurboBrowser-Windows-EXE`)** or from **Releases → `${{ steps.meta.outputs.release_tag }}`**."
+          $md -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload TurboBrowser Windows EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TurboBrowser-Windows-EXE
+          if-no-files-found: error
           path: |
             windows-desktop/dist/*.exe
-          retention-days: 30
+            windows-desktop/dist/SHA256SUMS.txt
+          retention-days: 90
+
+      - name: Publish Direct Download Release
+        if: ${{ steps.meta.outputs.publish_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "TurboBrowser Windows v${{ steps.meta.outputs.app_version }}"
+          body: |
+            Ready-to-run Windows x64 builds of **TurboBrowser v${{ steps.meta.outputs.app_version }}**:
+            - **Setup EXE**: Full installer with Desktop & Start Menu shortcuts.
+            - **Portable EXE**: Run directly without installing.
+
+            **Note:** Builds are unsigned; if Windows SmartScreen appears, click **More info → Run anyway**.
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          files: |
+            windows-desktop/dist/*.exe
+            windows-desktop/dist/SHA256SUMS.txt

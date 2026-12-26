@@ -7,7 +7,7 @@
   <title>TurboBrowser</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body data-theme="aurora">
   <!-- Fixed 52px Top Navigation / Omnibox Bar -->
   <header class="topbar" id="topbar">
     <div class="nav-group">
@@ -17,7 +17,7 @@
       <button class="icon-btn" id="btnForward" title="Forward (Alt+Right)" aria-label="Forward">
         <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
       </button>
-      <button class="icon-btn" id="btnReload" title="Reload (Ctrl+R)" aria-label="Reload">
+      <button class="icon-btn" id="btnReload" title="Reload (Ctrl+R / F5)" aria-label="Reload">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
       </button>
       <button class="icon-btn" id="btnHome" title="Toggle Home Screen" aria-label="Home">
@@ -27,7 +27,10 @@
 
     <div class="omnibox" id="omnibox">
       <span class="profile-pill hidden" id="activeProfilePill"></span>
-      <input type="text" id="urlInput" placeholder="Search or type website URL..." spellcheck="false" autocomplete="off" />
+      <input type="text" id="urlInput" placeholder="Search or type website URL... (Ctrl+L)" spellcheck="false" autocomplete="off" />
+      <button class="omni-btn" id="btnFind" title="Find in Page (Ctrl+F)" aria-label="Find in Page">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+      </button>
       <button class="omni-btn" id="btnBookmark" title="Bookmark this page" aria-label="Bookmark">
         <svg viewBox="0 0 24 24"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 22 12 18.56 5.82 22 7 14.14l-5-4.87 6.91-1.01L12 2z"/></svg>
       </button>
@@ -37,6 +40,14 @@
     </div>
 
     <div class="nav-group">
+      <button class="icon-btn shield-btn" id="btnShield" title="Ad & Tracker Shield" aria-label="Ad Shield">
+        <svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9.74-7 11-3.5-1.26-7-6-7-11V6l7-4z"/></svg>
+        <span class="badge-count hidden" id="shieldBadge">0</span>
+      </button>
+      <button class="icon-btn" id="btnDownloads" title="Downloads (Ctrl+J)" aria-label="Downloads">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span class="badge-dot hidden" id="downloadsBadge"></span>
+      </button>
       <button class="tabs-btn" id="btnTabs" title="Open Tabs & Live Preview (Ctrl+Shift+T)">
         <span id="tabCountBadge">1</span>
       </button>
@@ -49,6 +60,19 @@
     </div>
     <div class="progress-line" id="progressLine"></div>
   </header>
+
+  <!-- Floating Find in Page Bar (44px tall when open) -->
+  <div class="find-bar hidden" id="findBar">
+    <input type="text" id="findInput" placeholder="Find in page..." spellcheck="false" autocomplete="off" />
+    <span class="find-count" id="findCount">0 / 0</span>
+    <button class="icon-btn small" id="btnFindPrev" title="Previous match (Shift+Enter)" aria-label="Previous match">
+      <svg viewBox="0 0 24 24"><path d="M18 15l-6-6-6 6"/></svg>
+    </button>
+    <button class="icon-btn small" id="btnFindNext" title="Next match (Enter)" aria-label="Next match">
+      <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <button class="icon-btn small" id="btnFindClose" title="Close (Esc)" aria-label="Close find bar">✕</button>
+  </div>
 
   <!-- Main Home Screen (Shown whenever active tab is on Home) -->
   <main class="home-screen" id="homeScreen">
@@ -63,7 +87,7 @@
       <div class="brand-hero">
         <img src="../../assets/icon.png" alt="TurboBrowser" class="hero-logo" />
         <h1>TurboBrowser</h1>
-        <p>Fast · Private · Ad-Free · Multi-Account Desktop</p>
+        <p>Fast · Private · Ad-Free · Multi-Account Windows v2.0</p>
       </div>
 
       <section id="groupsContainer" class="groups-container"></section>
@@ -73,9 +97,23 @@
         <div id="recentList" class="recent-list"></div>
       </section>
 
-      <p class="home-tip">Hold &amp; drag any app left/right to reorder · Click pencil (top-left) to edit apps · Tabs persist after closing</p>
+      <p class="home-tip">Hold &amp; drag apps left/right to reorder · Ctrl+F Find · Ctrl+J Downloads · Ctrl+Shift+N Private · F11 Fullscreen</p>
     </div>
   </main>
+
+  <!-- Friendly Offline / Error Page -->
+  <div class="error-screen hidden" id="errorScreen">
+    <div class="error-card">
+      <div class="error-badge">!</div>
+      <h2>Can't reach this page</h2>
+      <p id="errorMessage">Check your internet connection or verify the URL.</p>
+      <div class="error-url" id="errorUrl"></div>
+      <div class="btn-row">
+        <button class="secondary-btn" id="btnErrorHome">Go Home</button>
+        <button class="primary-btn" id="btnErrorRetry">Retry</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Recents / Open Tabs Carousel Overlay -->
   <div class="overlay hidden" id="recentsOverlay">
@@ -98,7 +136,7 @@
     </div>
   </div>
 
-  <!-- Generic Modal Backdrop (Settings, Edit App, Manage Spaces, Bookmarks/History) -->
+  <!-- Generic Modal Backdrop (Settings, Downloads, Edit App, Manage Spaces, Bookmarks/History) -->
   <div class="modal-backdrop hidden" id="modalBackdrop">
     <div class="modal-card" id="modalCard">
       <div class="modal-head">
