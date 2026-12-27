@@ -30,11 +30,12 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.io.ByteArrayInputStream
 import kotlin.random.Random
 
@@ -76,13 +77,36 @@ class YouTubeMusicPlayerController(
 
     private var activeTab: MusicTab = MusicTab.FEED
     private var activeMood: String = YouTubeMusicEngine.feedMoods.first().first
-    private var feedTracks: List<MusicTrack> = emptyList()
-    private var searchTracks: List<MusicTrack> = emptyList()
-    private var lastSearchQuery: String = ""
+
+    // Feed infinite-scroll state
+    private val feedTracks: MutableList<MusicTrack> = mutableListOf()
+    private val feedSeenIds: HashSet<String> = HashSet()
+    private var feedContinuationToken: String? = null
+    private var feedQueryIndex: Int = 0
+    private var feedHasMore: Boolean = true
+    private var feedGeneration: Int = 0
     private var isLoadingFeed = false
-    private var isLoadingSearch = false
+    private var isLoadingMoreFeed = false
     private var feedError: String? = null
+    private var feedLoadMoreError: String? = null
+    private var feedEmptyStreak: Int = 0
+
+    // Search infinite-scroll state
+    private val searchTracks: MutableList<MusicTrack> = mutableListOf()
+    private val searchSeenIds: HashSet<String> = HashSet()
+    private var lastSearchQuery: String = ""
+    private var searchContinuationToken: String? = null
+    private var searchHasMore: Boolean = false
+    private var searchGeneration: Int = 0
+    private var isLoadingSearch = false
+    private var isLoadingMoreSearch = false
     private var searchError: String? = null
+    private var searchLoadMoreError: String? = null
+
+    private enum class QueueSource { NONE, FEED, SEARCH, LIKES, RECENT }
+    private var queueSource: QueueSource = QueueSource.NONE
+    private var queueMood: String = ""
+    private var queueSearchQuery: String = ""
 
     private var queue: MutableList<MusicTrack> = mutableListOf()
     private var queueIndex: Int = -1
@@ -96,6 +120,25 @@ class YouTubeMusicPlayerController(
     private var isUserSeeking = false
     private var hasLoadedInitialFeed = false
 
+    // RecyclerView list model
+    private sealed class ListItem {
+        data class Header(val title: String) : ListItem()
+        data class TrackRow(
+            val track: MusicTrack,
+            val sourceList: List<MusicTrack>,
+            val sourceIndex: Int,
+            val sourceType: QueueSource
+        ) : ListItem()
+        data class Footer(
+            val isLoading: Boolean,
+            val errorText: String?,
+            val loadedCount: Int,
+            val hasMore: Boolean
+        ) : ListItem()
+    }
+    private val listItems: MutableList<ListItem> = mutableListOf()
+    private lateinit var trackAdapter: TrackListAdapter
+
     // Overlay views
     private lateinit var tabSearchBtn: LinearLayout
     private lateinit var tabLikesBtn: LinearLayout
@@ -107,8 +150,8 @@ class YouTubeMusicPlayerController(
     private lateinit var searchInput: EditText
     private lateinit var moodStripScroll: HorizontalScrollView
     private lateinit var moodStripContainer: LinearLayout
-    private lateinit var listScroll: ScrollView
-    private lateinit var listContainer: LinearLayout
+    private lateinit var listRecyclerView: RecyclerView
+    private lateinit var listLayoutManager: LinearLayoutManager
     private lateinit var loadingBar: ProgressBar
     private lateinit var emptyStateText: TextView
 
@@ -459,19 +502,32 @@ class YouTubeMusicPlayerController(
             )
         }
 
-        listScroll = ScrollView(activity).apply {
+        listLayoutManager = LinearLayoutManager(activity)
+        trackAdapter = TrackListAdapter()
+        listRecyclerView = RecyclerView(activity).apply {
+            layoutManager = listLayoutManager
+            adapter = trackAdapter
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(0, dp(2), 0, dp(20))
+            itemAnimator = null
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    super.onScrolled(recyclerView, dx, dy)
+                    if (dy <= 0) return
+                    val total = listLayoutManager.itemCount
+                    val lastVisible = listLayoutManager.findLastVisibleItemPosition()
+                    if (total > 0 && lastVisible >= total - 7) {
+                        maybeTriggerLoadMore()
+                    }
+                }
+            })
         }
-        listContainer = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(2), 0, dp(16))
-        }
-        listScroll.addView(listContainer)
 
         emptyStateText = TextView(activity).apply {
             textSize = 13.5f
@@ -485,7 +541,7 @@ class YouTubeMusicPlayerController(
             visibility = View.GONE
         }
 
-        contentFrame.addView(listScroll)
+        contentFrame.addView(listRecyclerView)
         contentFrame.addView(emptyStateText)
         root.addView(contentFrame)
 
@@ -1055,15 +1111,115 @@ class YouTubeMusicPlayerController(
         }
     }
 
+    private fun maybeTriggerLoadMore() {
+        when (activeTab) {
+            MusicTab.FEED -> {
+                if (!isLoadingFeed && !isLoadingMoreFeed && feedHasMore && feedTracks.isNotEmpty() && feedLoadMoreError == null) {
+                    loadMoreFeed()
+                }
+            }
+            MusicTab.SEARCH -> {
+                if (!isLoadingSearch && !isLoadingMoreSearch && searchHasMore && searchTracks.isNotEmpty() && searchLoadMoreError == null) {
+                    loadMoreSearch()
+                }
+            }
+            MusicTab.LIKES -> Unit
+        }
+    }
+
     private fun fetchFeed(mood: String) {
+        val gen = ++feedGeneration
         isLoadingFeed = true
+        isLoadingMoreFeed = false
         feedError = null
-        if (activeTab == MusicTab.FEED) renderActiveTab()
-        YouTubeMusicEngine.loadFeed(mood) { tracks, err ->
+        feedLoadMoreError = null
+        feedTracks.clear()
+        feedSeenIds.clear()
+        feedContinuationToken = null
+        feedQueryIndex = 0
+        feedHasMore = true
+        feedEmptyStreak = 0
+        if (activeTab == MusicTab.FEED) {
+            listRecyclerView.scrollToPosition(0)
+            renderActiveTab()
+        }
+        YouTubeMusicEngine.loadFeedPage(mood, continuationToken = null, queryIndex = 0, limit = 40) { page ->
+            if (gen != feedGeneration) return@loadFeedPage
             isLoadingFeed = false
-            feedTracks = tracks
-            feedError = err
+            val added = appendUniqueTracks(feedTracks, feedSeenIds, page.tracks)
+            feedContinuationToken = page.continuationToken
+            feedQueryIndex = page.nextQueryIndex
+            feedHasMore = page.hasMore
+            feedError = if (feedTracks.isEmpty()) page.error ?: "No songs found" else null
             if (activeTab == MusicTab.FEED) renderActiveTab()
+            // Top up immediately if first page came back sparse (< 18 unique tracks) so screen feels rich
+            if (added > 0 && feedTracks.size < 18 && feedHasMore) {
+                loadMoreFeed()
+            }
+        }
+    }
+
+    private fun loadMoreFeed() {
+        if (isLoadingFeed || isLoadingMoreFeed || !feedHasMore) return
+        val gen = feedGeneration
+        val mood = activeMood
+        isLoadingMoreFeed = true
+        feedLoadMoreError = null
+        if (activeTab == MusicTab.FEED) updateFooterOnly()
+
+        YouTubeMusicEngine.loadFeedPage(
+            moodLabel = mood,
+            continuationToken = feedContinuationToken,
+            queryIndex = feedQueryIndex,
+            limit = 40
+        ) { page ->
+            if (gen != feedGeneration) return@loadFeedPage
+            isLoadingMoreFeed = false
+            feedContinuationToken = page.continuationToken
+            feedQueryIndex = page.nextQueryIndex
+            feedHasMore = page.hasMore
+
+            if (page.error != null && page.tracks.isEmpty()) {
+                feedLoadMoreError = page.error
+                if (activeTab == MusicTab.FEED) updateFooterOnly()
+                return@loadFeedPage
+            }
+
+            val addedTracks = mutableListOf<MusicTrack>()
+            page.tracks.forEach { t ->
+                if (feedSeenIds.add(t.videoId)) {
+                    feedTracks.add(t)
+                    addedTracks.add(t)
+                }
+            }
+
+            // Keep active playback queue synced seamlessly when playing from this feed mood
+            if (addedTracks.isNotEmpty() && queueSource == QueueSource.FEED && queueMood == mood) {
+                queue.addAll(addedTracks)
+            }
+
+            if (addedTracks.isEmpty()) {
+                feedEmptyStreak += 1
+                if (feedEmptyStreak <= 4 && feedHasMore) {
+                    // Rotate cleanly to next sub-query without bothering the user
+                    feedContinuationToken = null
+                    if (activeTab == MusicTab.FEED) updateFooterOnly()
+                    loadMoreFeed()
+                    return@loadFeedPage
+                } else {
+                    feedEmptyStreak = 0
+                }
+            } else {
+                feedEmptyStreak = 0
+            }
+
+            if (activeTab == MusicTab.FEED) {
+                if (addedTracks.isNotEmpty()) {
+                    appendTracksToRecycler(addedTracks, QueueSource.FEED, feedTracks)
+                } else {
+                    updateFooterOnly()
+                }
+            }
         }
     }
 
@@ -1071,52 +1227,195 @@ class YouTubeMusicPlayerController(
         val clean = query.trim()
         if (clean.isEmpty()) return
         hideKeyboard()
+        val gen = ++searchGeneration
         lastSearchQuery = clean
         isLoadingSearch = true
+        isLoadingMoreSearch = false
         searchError = null
-        if (activeTab == MusicTab.SEARCH) renderActiveTab()
-        YouTubeMusicEngine.searchTracks(clean) { tracks, err ->
+        searchLoadMoreError = null
+        searchTracks.clear()
+        searchSeenIds.clear()
+        searchContinuationToken = null
+        searchHasMore = false
+        if (activeTab == MusicTab.SEARCH) {
+            listRecyclerView.scrollToPosition(0)
+            renderActiveTab()
+        }
+        YouTubeMusicEngine.searchPage(clean, continuationToken = null, limit = 40) { page ->
+            if (gen != searchGeneration) return@searchPage
             isLoadingSearch = false
-            searchTracks = tracks
-            searchError = err
+            appendUniqueTracks(searchTracks, searchSeenIds, page.tracks)
+            searchContinuationToken = page.continuationToken
+            searchHasMore = page.hasMore
+            searchError = if (searchTracks.isEmpty()) page.error ?: "No songs found" else null
             if (activeTab == MusicTab.SEARCH) renderActiveTab()
         }
     }
 
+    private fun loadMoreSearch() {
+        if (isLoadingSearch || isLoadingMoreSearch || !searchHasMore || lastSearchQuery.isBlank()) return
+        val gen = searchGeneration
+        val q = lastSearchQuery
+        isLoadingMoreSearch = true
+        searchLoadMoreError = null
+        if (activeTab == MusicTab.SEARCH) updateFooterOnly()
+
+        YouTubeMusicEngine.searchPage(q, continuationToken = searchContinuationToken, limit = 40) { page ->
+            if (gen != searchGeneration) return@searchPage
+            isLoadingMoreSearch = false
+            searchContinuationToken = page.continuationToken
+            searchHasMore = page.hasMore
+
+            if (page.error != null && page.tracks.isEmpty()) {
+                searchLoadMoreError = page.error
+                if (activeTab == MusicTab.SEARCH) updateFooterOnly()
+                return@searchPage
+            }
+
+            val addedTracks = mutableListOf<MusicTrack>()
+            page.tracks.forEach { t ->
+                if (searchSeenIds.add(t.videoId)) {
+                    searchTracks.add(t)
+                    addedTracks.add(t)
+                }
+            }
+
+            if (addedTracks.isNotEmpty() && queueSource == QueueSource.SEARCH && queueSearchQuery == q) {
+                queue.addAll(addedTracks)
+            }
+
+            if (activeTab == MusicTab.SEARCH) {
+                if (addedTracks.isNotEmpty()) {
+                    appendTracksToRecycler(addedTracks, QueueSource.SEARCH, searchTracks)
+                } else {
+                    updateFooterOnly()
+                }
+            }
+        }
+    }
+
+    private fun appendUniqueTracks(
+        target: MutableList<MusicTrack>,
+        seen: HashSet<String>,
+        incoming: List<MusicTrack>
+    ): Int {
+        var added = 0
+        incoming.forEach { track ->
+            if (seen.add(track.videoId)) {
+                target.add(track)
+                added += 1
+            }
+        }
+        return added
+    }
+
+    private fun currentFeedHeaderLabel(): String =
+        "$activeMood · ${feedTracks.size} songs"
+
+    private fun currentSearchHeaderLabel(): String =
+        "Results · \"$lastSearchQuery\" (${searchTracks.size})"
+
+    private fun appendTracksToRecycler(
+        addedTracks: List<MusicTrack>,
+        sourceType: QueueSource,
+        backingList: List<MusicTrack>
+    ) {
+        if (!uiBuilt) return
+        val footerIdx = listItems.indexOfLast { it is ListItem.Footer }
+        val startIndexInBacking = backingList.size - addedTracks.size
+        val newRows = addedTracks.mapIndexed { offset, track ->
+            ListItem.TrackRow(track, backingList, startIndexInBacking + offset, sourceType)
+        }
+        if (footerIdx >= 0) {
+            listItems.addAll(footerIdx, newRows)
+            trackAdapter.notifyItemRangeInserted(footerIdx, newRows.size)
+        } else {
+            val insertAt = listItems.size
+            listItems.addAll(newRows)
+            trackAdapter.notifyItemRangeInserted(insertAt, newRows.size)
+        }
+        // Update live count in the matching section header without resetting scroll
+        val headerLabel = if (sourceType == QueueSource.FEED) currentFeedHeaderLabel() else currentSearchHeaderLabel()
+        val headerIdx = listItems.indexOfLast { it is ListItem.Header }
+        if (headerIdx >= 0) {
+            listItems[headerIdx] = ListItem.Header(headerLabel)
+            trackAdapter.notifyItemChanged(headerIdx)
+        }
+        updateFooterOnly()
+    }
+
+    private fun updateFooterOnly() {
+        if (!uiBuilt) return
+        val footerIdx = listItems.indexOfLast { it is ListItem.Footer }
+        val footer = buildCurrentFooter() ?: return
+        if (footerIdx >= 0) {
+            listItems[footerIdx] = footer
+            trackAdapter.notifyItemChanged(footerIdx)
+        } else {
+            listItems.add(footer)
+            trackAdapter.notifyItemInserted(listItems.size - 1)
+        }
+    }
+
+    private fun buildCurrentFooter(): ListItem.Footer? = when (activeTab) {
+        MusicTab.FEED -> if (feedTracks.isNotEmpty()) {
+            ListItem.Footer(
+                isLoading = isLoadingMoreFeed,
+                errorText = feedLoadMoreError,
+                loadedCount = feedTracks.size,
+                hasMore = feedHasMore
+            )
+        } else null
+        MusicTab.SEARCH -> if (searchTracks.isNotEmpty()) {
+            ListItem.Footer(
+                isLoading = isLoadingMoreSearch,
+                errorText = searchLoadMoreError,
+                loadedCount = searchTracks.size,
+                hasMore = searchHasMore
+            )
+        } else null
+        MusicTab.LIKES -> null
+    }
+
     private fun renderActiveTab() {
-        listContainer.removeAllViews()
+        listItems.clear()
         when (activeTab) {
             MusicTab.FEED -> {
                 loadingBar.visibility = if (isLoadingFeed) View.VISIBLE else View.GONE
                 if (isLoadingFeed && feedTracks.isEmpty()) {
+                    trackAdapter.notifyDataSetChanged()
                     showEmpty("Loading $activeMood music from YouTube...")
                     return
                 }
                 if (feedTracks.isEmpty()) {
+                    trackAdapter.notifyDataSetChanged()
                     showEmpty(feedError ?: "Tap a mood above to load music")
                     return
                 }
                 hideEmpty()
                 val recent = store.getRecentMusicTracks().take(6)
                 if (recent.isNotEmpty() && activeMood == "Trending") {
-                    addSectionHeader("Recently Played")
+                    listItems.add(ListItem.Header("Recently Played"))
                     recent.forEachIndexed { idx, track ->
-                        listContainer.addView(buildTrackRow(track, recent, idx))
+                        listItems.add(ListItem.TrackRow(track, recent, idx, QueueSource.RECENT))
                     }
                 }
-                addSectionHeader("$activeMood · Real YouTube Music")
+                listItems.add(ListItem.Header(currentFeedHeaderLabel()))
                 feedTracks.forEachIndexed { idx, track ->
-                    listContainer.addView(buildTrackRow(track, feedTracks, idx))
+                    listItems.add(ListItem.TrackRow(track, feedTracks, idx, QueueSource.FEED))
                 }
+                buildCurrentFooter()?.let { listItems.add(it) }
             }
 
             MusicTab.SEARCH -> {
                 loadingBar.visibility = if (isLoadingSearch) View.VISIBLE else View.GONE
                 if (isLoadingSearch) {
+                    trackAdapter.notifyDataSetChanged()
                     showEmpty("Searching YouTube for \"$lastSearchQuery\"...")
                     return
                 }
                 if (searchTracks.isEmpty()) {
+                    trackAdapter.notifyDataSetChanged()
                     val hint = if (lastSearchQuery.isBlank()) {
                         "Search any song, singer, or mood\nAd-free Spotify-style audio from real YouTube"
                     } else {
@@ -1126,26 +1425,29 @@ class YouTubeMusicPlayerController(
                     return
                 }
                 hideEmpty()
-                addSectionHeader("Results · \"${lastSearchQuery}\" (${searchTracks.size})")
+                listItems.add(ListItem.Header(currentSearchHeaderLabel()))
                 searchTracks.forEachIndexed { idx, track ->
-                    listContainer.addView(buildTrackRow(track, searchTracks, idx))
+                    listItems.add(ListItem.TrackRow(track, searchTracks, idx, QueueSource.SEARCH))
                 }
+                buildCurrentFooter()?.let { listItems.add(it) }
             }
 
             MusicTab.LIKES -> {
                 loadingBar.visibility = View.GONE
                 val liked = store.getLikedTracks()
                 if (liked.isEmpty()) {
+                    trackAdapter.notifyDataSetChanged()
                     showEmpty("No liked songs yet.\nTap the heart ♥ on any song to save it here.")
                     return
                 }
                 hideEmpty()
-                addSectionHeader("Liked Songs (${liked.size})")
+                listItems.add(ListItem.Header("Liked Songs (${liked.size})"))
                 liked.forEachIndexed { idx, track ->
-                    listContainer.addView(buildTrackRow(track, liked, idx))
+                    listItems.add(ListItem.TrackRow(track, liked, idx, QueueSource.LIKES))
                 }
             }
         }
+        trackAdapter.notifyDataSetChanged()
     }
 
     private fun showEmpty(text: String) {
@@ -1157,115 +1459,217 @@ class YouTubeMusicPlayerController(
         emptyStateText.visibility = View.GONE
     }
 
-    private fun addSectionHeader(label: String) {
-        listContainer.addView(TextView(activity).apply {
-            text = label
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-        })
+    private fun notifyTrackUpdated(videoId: String?) {
+        if (videoId.isNullOrBlank() || !uiBuilt) return
+        listItems.forEachIndexed { idx, item ->
+            if (item is ListItem.TrackRow && item.track.videoId == videoId) {
+                trackAdapter.notifyItemChanged(idx)
+            }
+        }
     }
 
-    private fun buildTrackRow(track: MusicTrack, sourceList: List<MusicTrack>, index: Int): View {
-        val isCurrent = currentTrack?.videoId == track.videoId
-        val hasWp = hasWallpaperProvider()
+    private inner class TrackListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        private val typeHeader = 0
+        private val typeTrack = 1
+        private val typeFooter = 2
 
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(9), dp(8), dp(9))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(15).toFloat()
-                setColor(
-                    when {
-                        isCurrent -> Color.parseColor("#59FF2E5B")
-                        hasWp -> Color.parseColor("#660E1523")
-                        else -> Color.parseColor("#E6111827")
+        override fun getItemCount(): Int = listItems.size
+
+        override fun getItemViewType(position: Int): Int = when (listItems[position]) {
+            is ListItem.Header -> typeHeader
+            is ListItem.TrackRow -> typeTrack
+            is ListItem.Footer -> typeFooter
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            return when (viewType) {
+                typeHeader -> HeaderVH(TextView(activity).apply {
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    layoutParams = RecyclerView.LayoutParams(
+                        RecyclerView.LayoutParams.MATCH_PARENT,
+                        RecyclerView.LayoutParams.WRAP_CONTENT
+                    )
+                })
+                typeFooter -> {
+                    val wrap = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER
+                        setPadding(dp(14), dp(14), dp(14), dp(14))
+                        layoutParams = RecyclerView.LayoutParams(
+                            RecyclerView.LayoutParams.MATCH_PARENT,
+                            RecyclerView.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(4) }
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(14).toFloat()
+                            setColor(Color.parseColor("#440E1523"))
+                            setStroke(dp(1), Color.parseColor("#22FFFFFF"))
+                        }
                     }
-                )
-                setStroke(
-                    dp(1),
-                    if (isCurrent) accentColor else Color.parseColor("#2BFFFFFF")
-                )
+                    val spinner = ProgressBar(activity).apply {
+                        isIndeterminate = true
+                        layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                            marginEnd = dp(10)
+                        }
+                    }
+                    val label = TextView(activity).apply {
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        setTypeface(typeface, Typeface.BOLD)
+                    }
+                    wrap.addView(spinner)
+                    wrap.addView(label)
+                    FooterVH(wrap, spinner, label)
+                }
+                else -> {
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(9), dp(8), dp(9))
+                        layoutParams = RecyclerView.LayoutParams(
+                            RecyclerView.LayoutParams.MATCH_PARENT,
+                            RecyclerView.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(8) }
+                        isClickable = true
+                        isFocusable = true
+                    }
+
+                    val artFrame = FrameLayout(activity).apply {
+                        clipToOutline = true
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(10).toFloat()
+                            setColor(Color.parseColor("#1E293B"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginEnd = dp(12) }
+                    }
+                    val thumb = ImageView(activity).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    artFrame.addView(thumb)
+
+                    val meta = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val title = TextView(activity).apply {
+                        textSize = 13.5f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTypeface(typeface, Typeface.BOLD)
+                    }
+                    val subtitle = TextView(activity).apply {
+                        textSize = 11.5f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(2) }
+                    }
+                    meta.addView(title)
+                    meta.addView(subtitle)
+
+                    val heartBtn = ImageButton(activity).apply {
+                        background = null
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                        contentDescription = "Like song"
+                        layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+                    }
+
+                    row.addView(artFrame)
+                    row.addView(meta)
+                    row.addView(heartBtn)
+                    TrackVH(row, thumb, title, subtitle, heartBtn)
+                }
             }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                playTrackFromList(sourceList, index, openSheet = false)
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val item = listItems[position]) {
+                is ListItem.Header -> (holder as HeaderVH).text.text = item.title
+                is ListItem.Footer -> {
+                    val vh = holder as FooterVH
+                    vh.spinner.visibility = if (item.isLoading) View.VISIBLE else View.GONE
+                    vh.label.text = when {
+                        item.isLoading -> "Loading more songs... (${item.loadedCount} loaded)"
+                        item.errorText != null -> "Couldn't load more · Tap to retry"
+                        item.hasMore -> "Load more songs (${item.loadedCount} loaded)"
+                        else -> "All ${item.loadedCount} songs loaded"
+                    }
+                    vh.root.setOnClickListener {
+                        if (activeTab == MusicTab.FEED && !isLoadingMoreFeed && feedHasMore) {
+                            feedLoadMoreError = null
+                            loadMoreFeed()
+                        } else if (activeTab == MusicTab.SEARCH && !isLoadingMoreSearch && searchHasMore) {
+                            searchLoadMoreError = null
+                            loadMoreSearch()
+                        }
+                    }
+                }
+                is ListItem.TrackRow -> {
+                    val vh = holder as TrackVH
+                    val track = item.track
+                    val isCurrent = currentTrack?.videoId == track.videoId
+                    val hasWp = hasWallpaperProvider()
+                    vh.root.background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(15).toFloat()
+                        setColor(
+                            when {
+                                isCurrent -> Color.parseColor("#59FF2E5B")
+                                hasWp -> Color.parseColor("#660E1523")
+                                else -> Color.parseColor("#E6111827")
+                            }
+                        )
+                        setStroke(
+                            dp(1),
+                            if (isCurrent) accentColor else Color.parseColor("#2BFFFFFF")
+                        )
+                    }
+                    vh.title.text = track.title
+                    vh.title.setTextColor(if (isCurrent) Color.WHITE else Color.parseColor("#F1F5F9"))
+                    vh.subtitle.text = if (track.duration.isNotBlank()) "${track.artist} · ${track.duration}" else track.artist
+                    YouTubeMusicEngine.loadThumbnail(track.thumbnailUrl, vh.thumb)
+                    val liked = store.isTrackLiked(track.videoId)
+                    vh.heart.setImageResource(if (liked) R.drawable.ic_music_heart_filled else R.drawable.ic_music_heart)
+                    vh.heart.setOnClickListener { toggleLike(track) }
+                    vh.root.setOnClickListener {
+                        playTrackFromList(item.sourceList, item.sourceIndex, openSheet = false, sourceType = item.sourceType)
+                    }
+                }
             }
         }
-
-        val artFrame = FrameLayout(activity).apply {
-            clipToOutline = true
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#1E293B"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginEnd = dp(12) }
-        }
-        val thumb = ImageView(activity).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        artFrame.addView(thumb)
-        YouTubeMusicEngine.loadThumbnail(track.thumbnailUrl, thumb)
-
-        val meta = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        meta.addView(TextView(activity).apply {
-            text = track.title
-            textSize = 13.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextColor(if (isCurrent) Color.WHITE else Color.parseColor("#F1F5F9"))
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        meta.addView(TextView(activity).apply {
-            text = if (track.duration.isNotBlank()) "${track.artist} · ${track.duration}" else track.artist
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor("#CBD5E1"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(2) }
-        })
-
-        val liked = store.isTrackLiked(track.videoId)
-        val heartBtn = ImageButton(activity).apply {
-            setImageResource(if (liked) R.drawable.ic_music_heart_filled else R.drawable.ic_music_heart)
-            background = null
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            contentDescription = "Like song"
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            setOnClickListener { toggleLike(track) }
-        }
-
-        row.addView(artFrame)
-        row.addView(meta)
-        row.addView(heartBtn)
-        return row
     }
+
+    private class HeaderVH(val text: TextView) : RecyclerView.ViewHolder(text)
+    private class FooterVH(val root: LinearLayout, val spinner: ProgressBar, val label: TextView) : RecyclerView.ViewHolder(root)
+    private class TrackVH(
+        val root: LinearLayout,
+        val thumb: ImageView,
+        val title: TextView,
+        val subtitle: TextView,
+        val heart: ImageButton
+    ) : RecyclerView.ViewHolder(root)
 
     private fun toggleLike(track: MusicTrack) {
         val nowLiked = store.toggleLikedTrack(track)
         updateTopNavUi()
         updatePlaybackViews()
-        renderActiveTab()
+        if (activeTab == MusicTab.LIKES) {
+            renderActiveTab()
+        } else {
+            notifyTrackUpdated(track.videoId)
+        }
         Toast.makeText(
             activity,
             if (nowLiked) "Added to Likes" else "Removed from Likes",
@@ -1273,15 +1677,24 @@ class YouTubeMusicPlayerController(
         ).show()
     }
 
-    private fun playTrackFromList(source: List<MusicTrack>, index: Int, openSheet: Boolean) {
+    private fun playTrackFromList(
+        source: List<MusicTrack>,
+        index: Int,
+        openSheet: Boolean,
+        sourceType: QueueSource = QueueSource.NONE
+    ) {
         if (source.isEmpty() || index !in source.indices) return
         queue = source.toMutableList()
         queueIndex = index
+        queueSource = sourceType
+        queueMood = if (sourceType == QueueSource.FEED) activeMood else ""
+        queueSearchQuery = if (sourceType == QueueSource.SEARCH) lastSearchQuery else ""
         playCurrentTrack()
         if (openSheet) openNowPlayingSheet()
     }
 
     private fun playCurrentTrack() {
+        val prevId = currentTrack?.videoId
         val track = queue.getOrNull(queueIndex) ?: return
         currentTrack = track
         lastEndedVideoId = ""
@@ -1298,8 +1711,18 @@ class YouTubeMusicPlayerController(
 
         updatePlaybackViews()
         updateExternalMiniPlayer()
-        renderActiveTab()
+        notifyTrackUpdated(prevId)
+        notifyTrackUpdated(track.videoId)
         emitTrackState(force = true)
+
+        // Prefetch next batch automatically when playback nears the end of loaded queue
+        if (queueIndex >= queue.size - 4) {
+            if (queueSource == QueueSource.FEED && queueMood == activeMood) {
+                loadMoreFeed()
+            } else if (queueSource == QueueSource.SEARCH && queueSearchQuery == lastSearchQuery) {
+                loadMoreSearch()
+            }
+        }
     }
 
     private fun playNext() {

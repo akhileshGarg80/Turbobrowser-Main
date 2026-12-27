@@ -27,6 +27,14 @@ data class TurboBuiltInApp(
     val accentHex: String
 )
 
+data class MusicPage(
+    val tracks: List<MusicTrack>,
+    val continuationToken: String?,
+    val nextQueryIndex: Int = 0,
+    val hasMore: Boolean = true,
+    val error: String? = null
+)
+
 object TurboAppCatalog {
     val allApps: List<TurboBuiltInApp> = listOf(
         TurboBuiltInApp(
@@ -66,7 +74,8 @@ object YouTubeMusicEngine {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newCachedThreadPool()
-    private val thumbCache = object : LruCache<String, Bitmap>(64) {}
+    // Bigger artwork cache so scrolling 100–1000+ songs stays silky smooth
+    private val thumbCache = object : LruCache<String, Bitmap>(160) {}
 
     val feedMoods: List<Pair<String, String>> = listOf(
         "Trending" to "trending hindi english songs official audio",
@@ -78,70 +87,314 @@ object YouTubeMusicEngine {
         "Chill" to "chill vibe relaxing songs audio"
     )
 
+    // Multi-query rotation per mood so infinite scrolling stays fresh across hundreds/thousands of unique songs
+    private val moodSubQueries: Map<String, List<String>> = mapOf(
+        "Trending" to listOf(
+            "trending hindi english songs official audio",
+            "top chart songs india 2025 audio",
+            "viral instagram reels songs full audio",
+            "new release hindi songs official audio",
+            "most played songs youtube music india",
+            "trending pop hip hop songs audio",
+            "superhit new songs official music audio"
+        ),
+        "Bollywood" to listOf(
+            "latest bollywood romantic songs audio",
+            "arijit singh best hit songs audio",
+            "evergreen bollywood love songs audio",
+            "90s bollywood classic hit songs audio",
+            "new hindi movie songs official audio",
+            "atif aslam shreya ghoshal hit songs audio",
+            "bollywood party dance songs audio",
+            "sad bollywood heartbreak songs audio",
+            "jubin nautiyal darshan raval songs audio"
+        ),
+        "Lo-Fi" to listOf(
+            "hindi lofi chill songs slow reverb",
+            "bollywood slowed and reverb songs",
+            "indian lofi night drive aesthetic songs",
+            "sad lofi hindi songs slow reverb",
+            "punjabi lofi slowed reverb songs",
+            "lofi hip hop study beats chill audio",
+            "midnight rain hindi lofi songs",
+            "acoustic lofi cover hindi songs",
+            "arijit singh lofi slowed reverb"
+        ),
+        "Punjabi" to listOf(
+            "latest punjabi hit songs audio",
+            "diljit dosanjh ap dhillon karan aujla songs",
+            "punjabi romantic songs official audio",
+            "sidhu moose wala shubh hit songs audio",
+            "new punjabi bhangra party songs audio",
+            "old punjabi evergreen hit songs audio",
+            "punjabi sad emotional songs audio",
+            "punjabi chill drive songs audio",
+            "harrdy sandhu b praak hit songs audio"
+        ),
+        "English" to listOf(
+            "top english pop hit songs official audio",
+            "billboard hot 100 songs audio",
+            "best english romantic songs audio",
+            "the weeknd dua lipa taylor swift songs",
+            "electronic edm dance hit songs audio",
+            "2010s nostalgic english pop songs audio",
+            "english rap hip hop hit songs audio",
+            "indie acoustic english songs audio",
+            "night drive english synth pop songs"
+        ),
+        "Phonk" to listOf(
+            "best phonk music bass boosted",
+            "brazilian phonk viral audio",
+            "drift phonk gym workout music",
+            "aggressive phonk montage audio",
+            "slowed phonk night drive music",
+            "house phonk funk music audio",
+            "sigma phonk trending beats audio"
+        ),
+        "Chill" to listOf(
+            "chill vibe relaxing songs audio",
+            "soft acoustic indie songs audio",
+            "late night drive relaxing music audio",
+            "indian indie chill songs audio",
+            "ambient study relaxing music audio",
+            "coffee shop acoustic songs audio",
+            "rainy day peaceful songs hindi english",
+            "sunset tropical chill house songs"
+        )
+    )
+
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
+    private fun buildMusicQuery(rawQuery: String): String {
+        val cleanQuery = rawQuery.trim()
+        val lower = cleanQuery.lowercase()
+        return if (
+            lower.contains("song") ||
+            lower.contains("music") ||
+            lower.contains("audio") ||
+            lower.contains("lofi") ||
+            lower.contains("lo-fi") ||
+            lower.contains("phonk") ||
+            lower.contains("reverb") ||
+            lower.contains("beats") ||
+            lower.contains("remix")
+        ) {
+            cleanQuery
+        } else {
+            "$cleanQuery song audio"
+        }
+    }
+
+    /**
+     * Backwards-compatible single-page search helper.
+     */
     fun searchTracks(
         rawQuery: String,
-        limit: Int = 25,
+        limit: Int = 35,
         onResult: (List<MusicTrack>, String?) -> Unit
+    ) {
+        searchPage(rawQuery, continuationToken = null, limit = limit) { page ->
+            onResult(page.tracks, page.error)
+        }
+    }
+
+    /**
+     * Paginated search: pass continuationToken = null for page 1,
+     * and the returned MusicPage.continuationToken for page 2, 3, 4...
+     */
+    fun searchPage(
+        rawQuery: String,
+        continuationToken: String? = null,
+        limit: Int = 40,
+        onResult: (MusicPage) -> Unit
     ) {
         val cleanQuery = rawQuery.trim()
         if (cleanQuery.isEmpty()) {
-            onResult(emptyList(), null)
+            onResult(MusicPage(emptyList(), null, hasMore = false))
             return
         }
         executor.execute {
             try {
-                // Keep search music-focused while respecting specific song/artist searches
-                val musicQuery = if (
-                    cleanQuery.lowercase().contains("song") ||
-                    cleanQuery.lowercase().contains("music") ||
-                    cleanQuery.lowercase().contains("audio") ||
-                    cleanQuery.lowercase().contains("lofi") ||
-                    cleanQuery.lowercase().contains("phonk")
-                ) {
-                    cleanQuery
+                val page = if (!continuationToken.isNullOrBlank()) {
+                    fetchViaInnerTube(query = null, continuationToken = continuationToken, limit = limit)
                 } else {
-                    "$cleanQuery song audio"
+                    val musicQuery = buildMusicQuery(cleanQuery)
+                    var first = fetchViaInnerTube(query = musicQuery, continuationToken = null, limit = limit)
+                    if (first.tracks.isEmpty()) {
+                        first = fetchViaResultsHtml(musicQuery, limit)
+                    }
+                    if (first.tracks.isEmpty() && musicQuery != cleanQuery) {
+                        first = fetchViaInnerTube(query = cleanQuery, continuationToken = null, limit = limit)
+                    }
+                    if (first.tracks.isEmpty() && musicQuery != cleanQuery) {
+                        first = fetchViaResultsHtml(cleanQuery, limit)
+                    }
+                    first
                 }
 
-                var tracks = fetchViaInnerTube(musicQuery, limit)
-                if (tracks.isEmpty()) {
-                    tracks = fetchViaResultsHtml(musicQuery, limit)
+                val hasMore = !page.continuationToken.isNullOrBlank()
+                val err = if (page.tracks.isEmpty() && continuationToken.isNullOrBlank()) {
+                    "No songs found"
+                } else {
+                    null
                 }
-                if (tracks.isEmpty() && musicQuery != cleanQuery) {
-                    tracks = fetchViaInnerTube(cleanQuery, limit)
+                mainHandler.post {
+                    onResult(
+                        MusicPage(
+                            tracks = page.tracks,
+                            continuationToken = page.continuationToken,
+                            nextQueryIndex = 0,
+                            hasMore = hasMore,
+                            error = err
+                        )
+                    )
                 }
-                if (tracks.isEmpty() && musicQuery != cleanQuery) {
-                    tracks = fetchViaResultsHtml(cleanQuery, limit)
+            } catch (_: Exception) {
+                mainHandler.post {
+                    onResult(
+                        MusicPage(
+                            tracks = emptyList(),
+                            continuationToken = continuationToken,
+                            hasMore = true,
+                            error = "Check internet connection"
+                        )
+                    )
                 }
-
-                mainHandler.post { onResult(tracks, if (tracks.isEmpty()) "No songs found" else null) }
-            } catch (e: Exception) {
-                mainHandler.post { onResult(emptyList(), "Check internet connection") }
             }
         }
     }
 
+    /**
+     * Backwards-compatible single-page feed helper.
+     */
     fun loadFeed(
         moodLabel: String,
-        limit: Int = 24,
+        limit: Int = 35,
         onResult: (List<MusicTrack>, String?) -> Unit
     ) {
-        val query = feedMoods.firstOrNull { it.first == moodLabel }?.second
-            ?: "trending music songs official audio"
-        searchTracks(query, limit, onResult)
+        loadFeedPage(moodLabel, continuationToken = null, queryIndex = 0, limit = limit) { page ->
+            onResult(page.tracks, page.error)
+        }
     }
 
-    private fun fetchViaInnerTube(query: String, limit: Int): List<MusicTrack> {
+    /**
+     * Infinite feed pagination:
+     * 1) Follows YouTube InnerTube continuation tokens for deep scrolling inside the current mood query.
+     * 2) Automatically rotates to the next curated sub-query for that mood once a continuation ends,
+     *    so users can scroll smoothly through 100, 500, 1000+ unique songs without running out.
+     */
+    fun loadFeedPage(
+        moodLabel: String,
+        continuationToken: String? = null,
+        queryIndex: Int = 0,
+        limit: Int = 40,
+        onResult: (MusicPage) -> Unit
+    ) {
+        val queries = moodSubQueries[moodLabel]
+            ?: listOf(
+                feedMoods.firstOrNull { it.first == moodLabel }?.second
+                    ?: "trending music songs official audio"
+            )
+        val safeIdx = queryIndex.coerceAtLeast(0) % queries.size
+        val activeQuery = queries[safeIdx]
+
+        executor.execute {
+            try {
+                // Step 1: If we have a continuation token, fetch next page from YouTube directly
+                if (!continuationToken.isNullOrBlank()) {
+                    val contPage = fetchViaInnerTube(query = null, continuationToken = continuationToken, limit = limit)
+                    if (contPage.tracks.isNotEmpty()) {
+                        val nextToken = contPage.continuationToken
+                        val nextIdx = if (!nextToken.isNullOrBlank()) safeIdx else (safeIdx + 1) % queries.size
+                        mainHandler.post {
+                            onResult(
+                                MusicPage(
+                                    tracks = contPage.tracks,
+                                    continuationToken = nextToken,
+                                    nextQueryIndex = nextIdx,
+                                    hasMore = true,
+                                    error = null
+                                )
+                            )
+                        }
+                        return@execute
+                    }
+                    // If continuation returned empty (token expired or ended), seamlessly advance to next sub-query
+                    val rotatedIdx = (safeIdx + 1) % queries.size
+                    val rotatedPage = fetchFreshFeedQuery(queries[rotatedIdx], limit)
+                    val nextToken = rotatedPage.continuationToken
+                    val nextIdx = if (!nextToken.isNullOrBlank()) rotatedIdx else (rotatedIdx + 1) % queries.size
+                    mainHandler.post {
+                        onResult(
+                            MusicPage(
+                                tracks = rotatedPage.tracks,
+                                continuationToken = nextToken,
+                                nextQueryIndex = nextIdx,
+                                hasMore = true,
+                                error = null
+                            )
+                        )
+                    }
+                    return@execute
+                }
+
+                // Step 2: Fresh query for this mood / rotated sub-query
+                val freshPage = fetchFreshFeedQuery(activeQuery, limit)
+                val nextToken = freshPage.continuationToken
+                val nextIdx = if (!nextToken.isNullOrBlank()) safeIdx else (safeIdx + 1) % queries.size
+                mainHandler.post {
+                    onResult(
+                        MusicPage(
+                            tracks = freshPage.tracks,
+                            continuationToken = nextToken,
+                            nextQueryIndex = nextIdx,
+                            hasMore = true,
+                            error = if (freshPage.tracks.isEmpty()) "No songs found" else null
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    onResult(
+                        MusicPage(
+                            tracks = emptyList(),
+                            continuationToken = null,
+                            nextQueryIndex = (safeIdx + 1) % queries.size,
+                            hasMore = true,
+                            error = "Check internet connection"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun fetchFreshFeedQuery(query: String, limit: Int): ExtractResult {
+        var result = fetchViaInnerTube(query = query, continuationToken = null, limit = limit)
+        if (result.tracks.isEmpty()) {
+            result = fetchViaResultsHtml(query, limit)
+        }
+        return result
+    }
+
+    private data class ExtractResult(
+        val tracks: List<MusicTrack>,
+        val continuationToken: String?
+    )
+
+    private fun fetchViaInnerTube(
+        query: String?,
+        continuationToken: String?,
+        limit: Int
+    ): ExtractResult {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 9000
-                readTimeout = 11000
+                readTimeout = 12000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("User-Agent", DESKTOP_UA)
@@ -162,9 +415,13 @@ object YouTubeMusicEngine {
                             .put("gl", "IN")
                     )
                 )
-                put("query", query)
-                // Video filter only (skip channels/playlists so every row is directly playable music)
-                put("params", "EgIQAQ%3D%3D")
+                if (!continuationToken.isNullOrBlank()) {
+                    put("continuation", continuationToken)
+                } else {
+                    put("query", query.orEmpty())
+                    // Video filter only (skip channels/playlists so every row is directly playable music)
+                    put("params", "EgIQAQ%3D%3D")
+                }
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -173,18 +430,18 @@ object YouTubeMusicEngine {
             }
 
             val code = conn.responseCode
-            if (code !in 200..299) return emptyList()
+            if (code !in 200..299) return ExtractResult(emptyList(), null)
             val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
             val json = JSONObject(body)
-            extractTracksFromSearchJson(json, limit)
+            extractTracksAndContinuation(json, limit)
         } catch (_: Exception) {
-            emptyList()
+            ExtractResult(emptyList(), null)
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun fetchViaResultsHtml(query: String, limit: Int): List<MusicTrack> {
+    private fun fetchViaResultsHtml(query: String, limit: Int): ExtractResult {
         var conn: HttpURLConnection? = null
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
@@ -192,11 +449,11 @@ object YouTubeMusicEngine {
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 9000
-                readTimeout = 11000
+                readTimeout = 12000
                 setRequestProperty("User-Agent", DESKTOP_UA)
                 setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             }
-            if (conn.responseCode !in 200..299) return emptyList()
+            if (conn.responseCode !in 200..299) return ExtractResult(emptyList(), null)
             val html = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
             val markers = listOf("var ytInitialData = ", "window[\"ytInitialData\"] = ")
             var jsonStr: String? = null
@@ -211,42 +468,55 @@ object YouTubeMusicEngine {
                     }
                 }
             }
-            if (jsonStr.isNullOrBlank()) return emptyList()
-            extractTracksFromSearchJson(JSONObject(jsonStr), limit)
+            if (jsonStr.isNullOrBlank()) return ExtractResult(emptyList(), null)
+            extractTracksAndContinuation(JSONObject(jsonStr), limit)
         } catch (_: Exception) {
-            emptyList()
+            ExtractResult(emptyList(), null)
         } finally {
             conn?.disconnect()
         }
     }
 
-    private fun extractTracksFromSearchJson(root: JSONObject, limit: Int): List<MusicTrack> {
+    private fun extractTracksAndContinuation(root: JSONObject, limit: Int): ExtractResult {
         val out = mutableListOf<MusicTrack>()
         val seenIds = HashSet<String>()
+        var continuationToken: String? = null
+
+        fun extractTokenFromItem(itemObj: JSONObject?): String? {
+            if (itemObj == null) return null
+            val cmd = itemObj
+                .optJSONObject("continuationEndpoint")
+                ?.optJSONObject("continuationCommand")
+            val token = cmd?.optString("token", "").orEmpty().trim()
+            return token.takeIf { it.length > 10 }
+        }
 
         fun walk(node: Any?) {
-            if (out.size >= limit || node == null) return
+            if (node == null) return
             when (node) {
                 is JSONObject -> {
-                    if (node.has("videoRenderer")) {
+                    if (out.size < limit && node.has("videoRenderer")) {
                         parseVideoRenderer(node.optJSONObject("videoRenderer"))?.let { track ->
                             if (seenIds.add(track.videoId)) {
                                 out.add(track)
                             }
                         }
-                        if (out.size >= limit) return
+                    }
+                    if (node.has("continuationItemRenderer")) {
+                        extractTokenFromItem(node.optJSONObject("continuationItemRenderer"))?.let { tok ->
+                            continuationToken = tok
+                        }
                     }
                     val keys = node.keys()
-                    while (keys.hasNext() && out.size < limit) {
+                    while (keys.hasNext()) {
                         val key = keys.next()
-                        if (key != "videoRenderer") {
+                        if (key != "videoRenderer" && key != "continuationItemRenderer") {
                             walk(node.opt(key))
                         }
                     }
                 }
                 is JSONArray -> {
                     for (i in 0 until node.length()) {
-                        if (out.size >= limit) return
                         walk(node.opt(i))
                     }
                 }
@@ -254,7 +524,7 @@ object YouTubeMusicEngine {
         }
 
         walk(root)
-        return out
+        return ExtractResult(out, continuationToken)
     }
 
     private fun parseVideoRenderer(vr: JSONObject?): MusicTrack? {
